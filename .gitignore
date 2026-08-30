@@ -1,0 +1,13 @@
+# Build artifacts
+/bin/
+*.exe
+*.test
+*.out
+
+# OS metadata
+.DS_Store
+
+# Local agent and IDE files (not part of the tracked repo)
+AGENTS.md
+.idea/
+.claude/
