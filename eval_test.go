@@ -1,0 +1,140 @@
+package scorium_test
+
+import (
+	"errors"
+	"os"
+	"testing"
+
+	scorium "github.com/Scorium-lang/scorium-go"
+)
+
+func mustParse(t *testing.T, src string) *scorium.Document {
+	t.Helper()
+	doc, err := scorium.Parse(src, scorium.ParseOptions{})
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	return doc
+}
+
+func TestReturnOutsideFunctionIsRejected(t *testing.T) {
+	doc := mustParse(t, "return 1")
+	_, err := scorium.Evaluate(doc, scorium.EvalOptions{})
+	var se *scorium.ScoriumError
+	if !errors.As(err, &se) || se.Code != "scorium::eval::return_outside_function" {
+		t.Fatalf("expected scorium::eval::return_outside_function, got %v", err)
+	}
+}
+
+func TestReturnPropagatesThroughNestedNodeBody(t *testing.T) {
+	doc := mustParse(t, "fn choose() {\n    wrapper {\n        return 7\n    }\n    return 9\n}\nanswer = choose()")
+	entries, err := scorium.Evaluate(doc, scorium.EvalOptions{})
+	if err != nil {
+		t.Fatalf("evaluate: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(entries))
+	}
+	leaf, ok := entries[0].(*scorium.LeafEntry)
+	if !ok {
+		t.Fatalf("expected a leaf entry, got %T", entries[0])
+	}
+	if leaf.Key != "answer" || leaf.Value.Kind != scorium.VInt || leaf.Value.Int != 7 {
+		t.Fatalf("expected answer = 7, got %+v", leaf)
+	}
+}
+
+func TestStandaloneHostCallEmitsHostCallEntry(t *testing.T) {
+	doc := mustParse(t, `log("hi", 1)`)
+	entries, err := scorium.Evaluate(doc, scorium.EvalOptions{
+		HostFunctions: map[string]scorium.HostFunction{
+			"log": func(args []scorium.Value) (scorium.Value, error) {
+				return scorium.StringValue("logged"), nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("evaluate: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(entries))
+	}
+	call, ok := entries[0].(*scorium.HostCallEntry)
+	if !ok {
+		t.Fatalf("expected a hostCall entry, got %T", entries[0])
+	}
+	if call.Name != "log" || len(call.Args) != 2 {
+		t.Fatalf("unexpected hostCall entry: %+v", call)
+	}
+	if call.Result.Kind != scorium.VString || call.Result.Str != "logged" {
+		t.Fatalf("unexpected hostCall result: %+v", call.Result)
+	}
+}
+
+func TestStandaloneFnCallEmitsNoHostCallEntry(t *testing.T) {
+	doc := mustParse(t, "fn announce() {\n    said = true\n}\nannounce()")
+	entries, err := scorium.Evaluate(doc, scorium.EvalOptions{})
+	if err != nil {
+		t.Fatalf("evaluate: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(entries))
+	}
+	if _, ok := entries[0].(*scorium.LeafEntry); !ok {
+		t.Fatalf("expected only the fn body's own leaf entry, got %T", entries[0])
+	}
+}
+
+func TestIncludeCycleIsDetected(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir+"/a.scor", `include "b.scor"`)
+	writeFile(t, dir+"/b.scor", `include "a.scor"`)
+	doc := mustParse(t, `include "b.scor"`)
+	_, err := scorium.Evaluate(doc, scorium.EvalOptions{BaseDir: dir})
+	var se *scorium.ScoriumError
+	if !errors.As(err, &se) || se.Code != "scorium::eval::include_cycle" {
+		t.Fatalf("expected scorium::eval::include_cycle, got %v", err)
+	}
+}
+
+func TestLoopBudgetExceeded(t *testing.T) {
+	doc := mustParse(t, "local n = 0\nwhile true do\n    n = n + 1\nend")
+	limit := 16
+	_, err := scorium.Evaluate(doc, scorium.EvalOptions{Sandbox: &scorium.SandboxOptions{MaxLoopIterations: limit, MaxFunctionCallDepth: 256}})
+	var se *scorium.ScoriumError
+	if !errors.As(err, &se) || se.Code != "scorium::eval::loop_budget_exceeded" {
+		t.Fatalf("expected scorium::eval::loop_budget_exceeded, got %v", err)
+	}
+}
+
+func TestIdentifierResolutionFiveSteps(t *testing.T) {
+	// step 1 (local) beats step 2 (@-var) beats step 4 (host value) beats step 5 (fallback string).
+	doc := mustParse(t, "@x = at_value\nresult = x")
+	entries, err := scorium.Evaluate(doc, scorium.EvalOptions{
+		HostValues: map[string]scorium.Value{"x": scorium.StringValue("host_value")},
+	})
+	if err != nil {
+		t.Fatalf("evaluate: %v", err)
+	}
+	leaf := entries[0].(*scorium.LeafEntry)
+	if leaf.Value.Str != "at_value" {
+		t.Fatalf("expected @-var to win over host value, got %q", leaf.Value.Str)
+	}
+
+	doc2 := mustParse(t, "result = undefined_name")
+	entries2, err := scorium.Evaluate(doc2, scorium.EvalOptions{})
+	if err != nil {
+		t.Fatalf("evaluate: %v", err)
+	}
+	leaf2 := entries2[0].(*scorium.LeafEntry)
+	if leaf2.Value.Kind != scorium.VString || leaf2.Value.Str != "undefined_name" {
+		t.Fatalf("expected fallback-to-string, got %+v", leaf2.Value)
+	}
+}
+
+func writeFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}

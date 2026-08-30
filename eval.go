@@ -1,0 +1,1193 @@
+package scorium
+
+import (
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+// IncludePolicy configures `include` behavior (scorium-spec §6). Matches
+// scorium-rust's IncludePolicy defaults: Enabled true, AllowParentTraversal
+// false.
+type IncludePolicy struct {
+	Enabled              bool
+	AllowParentTraversal bool
+}
+
+// SandboxOptions are required-but-defaults-open resource limits
+// (scorium-spec §3/§6): existence, configurability, and the error path
+// are normative; these default values are scorium-rust's own, not
+// independently justified. Script instruction/memory limits aren't
+// included -- no Lua VM is embedded, so they don't apply yet.
+type SandboxOptions struct {
+	MaxLoopIterations    int
+	MaxFunctionCallDepth int
+}
+
+var defaultSandbox = SandboxOptions{MaxLoopIterations: 1_000_000, MaxFunctionCallDepth: 256}
+
+// HostFunction is a host function reachable from expressions (f(a, b))
+// exactly like a Scorium fn -- "one registry, multiple surfaces"
+// (scorium-spec §6). A user-defined fn of the same name takes priority
+// (matches scorium-rust: it checks its own functions map before falling
+// back to the host registry). An error returned here is wrapped as
+// scorium::eval::type_error, matching scorium-rust's
+// Result<Value, String> host-function contract.
+type HostFunction func(args []Value) (Value, error)
+
+// EvalOptions configures Evaluate. IncludePolicy and Sandbox are
+// pointers: nil means "use the documented defaults"; a non-nil value is
+// used exactly as given (Go has no partial-struct-merge idiom, unlike
+// scorium-js's Partial<T> options).
+type EvalOptions struct {
+	// BaseDir is the directory relative `include "..."` paths resolve
+	// from. Defaults to the current working directory, matching a
+	// source with no file of its own.
+	BaseDir       string
+	IncludePolicy *IncludePolicy
+	Sandbox       *SandboxOptions
+	// HostFunctions is reachable via f(args) calls -- identifier-
+	// resolution step 4 is host *values*, not functions; see HostValues.
+	HostFunctions map[string]HostFunction
+	// HostValues is identifier resolution step 4 (scorium-spec §1):
+	// reachable as a plain identifier in expressions, after locals/
+	// @-vars/sibling-leaves and before the fallback-to-string.
+	HostValues map[string]Value
+}
+
+// A lexical binding. reassignable distinguishes a genuine `local`
+// declaration (updatable via a later `name = expr` leaf, scorium-spec §1
+// "Reassignment") from a function parameter or for-loop variable, which
+// is NOT reassignable this way -- confirmed by scorium-rust's own test:
+// a leaf named the same as a fn parameter still emits a leaf, it doesn't
+// silently vanish into a no-op self-reassignment.
+type binding struct {
+	value        Value
+	reassignable bool
+}
+type frame map[string]*binding
+
+// evalBudget holds the mutable sandbox counters. Always shared by
+// pointer across every evalCtx copy -- the loop budget is one counter
+// across the *whole* evaluation (scorium-spec §3), not per-scope.
+type evalBudget struct {
+	loopIterationsUsed int
+	callDepth          int
+}
+
+type evalCtx struct {
+	source *SourceFile
+	// @-variables: one flat scope, global to the whole evaluation, never
+	// reassignable. A shared map (Go maps are reference types), so
+	// mutating it through any evalCtx copy is visible to all.
+	atVars map[string]Value
+	// Locals/params/loop-vars: a stack of block scopes, innermost last.
+	// A pointer, since push/pop must be visible across the shallow
+	// evalCtx copies made when the sink is swapped (see sink below) --
+	// matches scorium-js's ctx.locals being the same array reference
+	// across a `{...ctx, sink: children}` spread.
+	locals *[]frame
+	// fn definitions: one flat scope (scorium-rust's own model is flat
+	// too). A shared map.
+	functions     map[string]*FnDef
+	hostFunctions map[string]HostFunction
+	hostValues    map[string]Value
+	// Where node/leaf/include/hostCall entries produced right now are
+	// appended. A pointer, swapped (not appended-to-globally) on
+	// entering a node body, so sibling-leaf resolution only ever sees
+	// the current body, never an ancestor's.
+	sink *[]Entry
+	// Where relative `include` paths resolve from -- changes to the
+	// included file's own directory inside its evaluation (scorium-rust
+	// does the same).
+	baseDir              string
+	includePolicy        IncludePolicy
+	includeStack         []string
+	maxLoopIterations    int
+	maxFunctionCallDepth int
+	budget               *evalBudget
+}
+
+type flowKind uint8
+
+const (
+	flowNormal flowKind = iota
+	flowReturn
+)
+
+type flow struct {
+	kind    flowKind
+	value   Value
+	span    Span
+	hasSpan bool
+}
+
+var normalFlow = flow{kind: flowNormal}
+
+// Evaluate evaluates the full language core (scorium-spec §1-3, §6)
+// except script {} -- see README.md "Current scope".
+func Evaluate(doc *Document, options EvalOptions) ([]Entry, error) {
+	sandbox := defaultSandbox
+	if options.Sandbox != nil {
+		sandbox = *options.Sandbox
+	}
+	includePolicy := IncludePolicy{Enabled: true, AllowParentTraversal: false}
+	if options.IncludePolicy != nil {
+		includePolicy = *options.IncludePolicy
+	}
+	baseDir := options.BaseDir
+	if baseDir == "" {
+		wd, err := os.Getwd()
+		if err == nil {
+			baseDir = wd
+		}
+	}
+	source := doc.Source
+	if source == nil {
+		source = &SourceFile{Name: "<input>", Text: ""}
+	}
+	locals := []frame{{}}
+	sink := []Entry{}
+	ctx := &evalCtx{
+		source:               source,
+		atVars:               map[string]Value{},
+		locals:               &locals,
+		functions:            map[string]*FnDef{},
+		hostFunctions:        options.HostFunctions,
+		hostValues:           options.HostValues,
+		sink:                 &sink,
+		baseDir:              baseDir,
+		includePolicy:        includePolicy,
+		maxLoopIterations:    sandbox.MaxLoopIterations,
+		maxFunctionCallDepth: sandbox.MaxFunctionCallDepth,
+		budget:               &evalBudget{},
+	}
+	if ctx.hostFunctions == nil {
+		ctx.hostFunctions = map[string]HostFunction{}
+	}
+	if ctx.hostValues == nil {
+		ctx.hostValues = map[string]Value{}
+	}
+	f, err := evalItems(doc.Items, ctx)
+	if err != nil {
+		return nil, err
+	}
+	if f.kind == flowReturn {
+		span := Span{Start: 0, End: 1}
+		if f.hasSpan {
+			span = f.span
+		}
+		return nil, newError("scorium::eval::return_outside_function", "`return` is only valid inside a Scorium function", ctx.source, span)
+	}
+	return *ctx.sink, nil
+}
+
+func evalItems(items []Item, ctx *evalCtx) (flow, error) {
+	for _, item := range items {
+		f, err := evalItem(item, ctx)
+		if err != nil {
+			return flow{}, err
+		}
+		if f.kind == flowReturn {
+			return f, nil
+		}
+	}
+	return normalFlow, nil
+}
+
+// evalBlockScoped runs body with a fresh, popped-after block scope (node
+// bodies, if/while bodies) -- so a local declared inside doesn't leak to
+// siblings evaluated afterward.
+func evalBlockScoped(body []Item, ctx *evalCtx) (flow, error) {
+	*ctx.locals = append(*ctx.locals, frame{})
+	f, err := evalItems(body, ctx)
+	*ctx.locals = (*ctx.locals)[:len(*ctx.locals)-1]
+	return f, err
+}
+
+func currentFrame(ctx *evalCtx) frame {
+	return (*ctx.locals)[len(*ctx.locals)-1]
+}
+
+func resolveLocal(ctx *evalCtx, name string) (Value, bool) {
+	locals := *ctx.locals
+	for idx := len(locals) - 1; idx >= 0; idx-- {
+		if b, ok := locals[idx][name]; ok {
+			return b.value, true
+		}
+	}
+	return Value{}, false
+}
+
+// resolveSiblingLeaf is §1 resolution step 3: a leaf emitted earlier in
+// the *same* body (ctx.sink is swapped per node body, so this never
+// reaches into an enclosing/ancestor body). Most recent match wins if a
+// key repeats.
+func resolveSiblingLeaf(ctx *evalCtx, name string) (Value, bool) {
+	sink := *ctx.sink
+	for idx := len(sink) - 1; idx >= 0; idx-- {
+		if leaf, ok := sink[idx].(*LeafEntry); ok && leaf.Key == name {
+			return leaf.Value, true
+		}
+	}
+	return Value{}, false
+}
+
+// isBound reports whether name resolves to anything bindable (steps 1-4
+// of §1). Used to decide the uncalled-member fallback-to-string rule.
+func isBound(ctx *evalCtx, name string) bool {
+	if _, ok := resolveLocal(ctx, name); ok {
+		return true
+	}
+	if _, ok := ctx.atVars[name]; ok {
+		return true
+	}
+	if _, ok := resolveSiblingLeaf(ctx, name); ok {
+		return true
+	}
+	if _, ok := ctx.hostValues[name]; ok {
+		return true
+	}
+	return false
+}
+
+// setLocalIfExists implements §1's leaf-reassignment rule: only a local
+// binding is updated in place; a param/loop-var binding of the same
+// name is NOT reassigned (the leaf still emits). Stops at the first
+// (innermost) match either way -- lexical shadowing.
+func setLocalIfExists(ctx *evalCtx, name string, value Value) bool {
+	locals := *ctx.locals
+	for idx := len(locals) - 1; idx >= 0; idx-- {
+		if b, ok := locals[idx][name]; ok {
+			if !b.reassignable {
+				return false
+			}
+			b.value = value
+			return true
+		}
+	}
+	return false
+}
+
+func evalItem(item Item, ctx *evalCtx) (flow, error) {
+	f, err := evalItemInner(item, ctx)
+	if err != nil {
+		if se, ok := err.(*ScoriumError); ok {
+			se.AttachSpan(ctx.source, item.ItemSpan())
+		}
+		return flow{}, err
+	}
+	return f, nil
+}
+
+func evalItemInner(item Item, ctx *evalCtx) (flow, error) {
+	switch it := item.(type) {
+	case *VarDef:
+		v, err := evalExpr(it.Value, ctx)
+		if err != nil {
+			return flow{}, err
+		}
+		ctx.atVars[it.Name] = v
+		return normalFlow, nil
+	case *LocalStmt:
+		v, err := evalExpr(it.Value, ctx)
+		if err != nil {
+			return flow{}, err
+		}
+		currentFrame(ctx)[it.Name] = &binding{value: v, reassignable: true}
+		return normalFlow, nil
+	case *LeafDecl:
+		v, err := evalExpr(it.Value, ctx)
+		if err != nil {
+			return flow{}, err
+		}
+		if !setLocalIfExists(ctx, it.Key, v) {
+			*ctx.sink = append(*ctx.sink, &LeafEntry{Key: it.Key, Value: v, Span: it.Span})
+		}
+		return normalFlow, nil
+	case *NodeDecl:
+		var header *string
+		if it.Header != nil {
+			header = &it.Header.Text
+		}
+		children := []Entry{}
+		childCtx := *ctx
+		childCtx.sink = &children
+		f, err := evalBlockScoped(it.Body, &childCtx)
+		if err != nil {
+			return flow{}, err
+		}
+		if f.kind == flowReturn {
+			return f, nil
+		}
+		*ctx.sink = append(*ctx.sink, &NodeEntry{Name: it.Name, Header: header, Children: children, Span: it.Span})
+		return normalFlow, nil
+	case *FnDef:
+		ctx.functions[it.Name] = it
+		return normalFlow, nil
+	case *ScriptBlock:
+		// Explicit-error requirement (scorium-spec §1/§5): a build that
+		// doesn't embed Lua must raise a clear diagnostic on script{},
+		// never silently skip it or treat the body as a no-op.
+		return flow{}, newBareError("scorium::eval::script_error", "script {} execution is not implemented in scorium-go (no Lua VM embedded; see scorium-spec §7, still unapproved)")
+	case *IncludeStmt:
+		pathVal, err := evalExpr(it.Path, ctx)
+		if err != nil {
+			return flow{}, err
+		}
+		if pathVal.Kind != VString {
+			return flow{}, newBareError("scorium::eval::type_error", "an include path must be a string, found "+pathVal.TypeName())
+		}
+		return execInclude(pathVal.Str, ctx, it.Span)
+	case *ExprStmt:
+		if err := execCallStmt(it.Expr, it.Span, ctx); err != nil {
+			return flow{}, err
+		}
+		return normalFlow, nil
+	case *IfStmt:
+		if truthy, err := evalTruthy(it.Cond, ctx); err != nil {
+			return flow{}, err
+		} else if truthy {
+			return evalBlockScoped(it.ThenBody, ctx)
+		}
+		for _, branch := range it.Elifs {
+			truthy, err := evalTruthy(branch.Cond, ctx)
+			if err != nil {
+				return flow{}, err
+			}
+			if truthy {
+				return evalBlockScoped(branch.Body, ctx)
+			}
+		}
+		if it.HasElse {
+			return evalBlockScoped(it.ElseBody, ctx)
+		}
+		return normalFlow, nil
+	case *ForStmt:
+		return evalFor(it, ctx)
+	case *WhileStmt:
+		for {
+			truthy, err := evalTruthy(it.Cond, ctx)
+			if err != nil {
+				return flow{}, err
+			}
+			if !truthy {
+				return normalFlow, nil
+			}
+			if err := checkLoopBudget(ctx); err != nil {
+				return flow{}, err
+			}
+			f, err := evalBlockScoped(it.Body, ctx)
+			if err != nil {
+				return flow{}, err
+			}
+			if f.kind == flowReturn {
+				return f, nil
+			}
+		}
+	case *ReturnStmt:
+		if it.Value == nil {
+			return flow{kind: flowReturn, value: NilValue(), span: it.Span, hasSpan: true}, nil
+		}
+		v, err := evalExpr(it.Value, ctx)
+		if err != nil {
+			return flow{}, err
+		}
+		return flow{kind: flowReturn, value: v, span: it.Span, hasSpan: true}, nil
+	}
+	return normalFlow, nil
+}
+
+func evalTruthy(expr Expr, ctx *evalCtx) (bool, error) {
+	v, err := evalExpr(expr, ctx)
+	if err != nil {
+		return false, err
+	}
+	return v.IsTruthy(), nil
+}
+
+func evalFor(it *ForStmt, ctx *evalCtx) (flow, error) {
+	startV, err := evalExpr(it.Start, ctx)
+	if err != nil {
+		return flow{}, err
+	}
+	startN, err := requireNumber(startV)
+	if err != nil {
+		return flow{}, err
+	}
+	stopV, err := evalExpr(it.Stop, ctx)
+	if err != nil {
+		return flow{}, err
+	}
+	stopN, err := requireNumber(stopV)
+	if err != nil {
+		return flow{}, err
+	}
+	stepN := 1.0
+	if it.Step != nil {
+		stepV, err := evalExpr(it.Step, ctx)
+		if err != nil {
+			return flow{}, err
+		}
+		stepN, err = requireNumber(stepV)
+		if err != nil {
+			return flow{}, err
+		}
+	}
+	if stepN == 0 {
+		return flow{}, newBareError("scorium::eval::type_error", "a `for` step of 0 is invalid")
+	}
+	for i := startN; (stepN > 0 && i <= stopN) || (stepN < 0 && i >= stopN); i += stepN {
+		if err := checkLoopBudget(ctx); err != nil {
+			return flow{}, err
+		}
+		var loopVal Value
+		if i == math.Trunc(i) {
+			loopVal = IntValue(int64(i))
+		} else {
+			loopVal = FloatValue(i)
+		}
+		*ctx.locals = append(*ctx.locals, frame{it.VarName: &binding{value: loopVal, reassignable: false}})
+		f, err := evalItems(it.Body, ctx)
+		*ctx.locals = (*ctx.locals)[:len(*ctx.locals)-1]
+		if err != nil {
+			return flow{}, err
+		}
+		if f.kind == flowReturn {
+			return f, nil
+		}
+	}
+	return normalFlow, nil
+}
+
+// execCallStmt handles a standalone call statement (always a CallExpr --
+// the parser doesn't accept any other shape at statement position).
+// Matches scorium-rust's exec_call_stmt: a call to a *host* function
+// (not a Scorium fn) emits a hostCall entry recording its name,
+// arguments, and result; anything else (a Scorium fn call, whose body
+// already emits its own entries) is just evaluated for its side effect.
+func execCallStmt(expr Expr, span Span, ctx *evalCtx) error {
+	if call, ok := expr.(CallExpr); ok {
+		if ident, ok := call.Callee.(IdentExpr); ok {
+			if _, isFn := ctx.functions[ident.Name]; !isFn {
+				if hostFn, ok := ctx.hostFunctions[ident.Name]; ok {
+					args := make([]Value, len(call.Args))
+					for i, a := range call.Args {
+						v, err := evalExpr(a, ctx)
+						if err != nil {
+							return err
+						}
+						args[i] = v
+					}
+					result, err := hostFn(args)
+					if err != nil {
+						return newBareError("scorium::eval::type_error", err.Error())
+					}
+					*ctx.sink = append(*ctx.sink, &HostCallEntry{Name: ident.Name, Args: args, Result: result, Span: span})
+					return nil
+				}
+			}
+		}
+	}
+	_, err := evalExpr(expr, ctx) // side effect only: any entries the callee's body produces land in ctx.sink
+	return err
+}
+
+// checkIncludePath enforces path containment (scorium-spec §6): reject a
+// textual `..`/absolute path outright, then -- independently, since a
+// purely relative path can still escape through a symlink -- canonicalize
+// both the include root and the resolved target and require containment.
+// If either canonicalization fails (e.g. the target doesn't exist yet),
+// skip the containment check and let the later read fail with
+// include_io instead -- matches scorium-rust's own fallback exactly.
+func checkIncludePath(pathStr string, ctx *evalCtx) (string, error) {
+	if !ctx.includePolicy.Enabled {
+		return "", newBareError("scorium::eval::includes_disabled", "`include` is disabled by the host application")
+	}
+	if !ctx.includePolicy.AllowParentTraversal && (filepath.IsAbs(pathStr) || hasParentTraversalComponent(pathStr)) {
+		return "", newBareError("scorium::eval::include_path_denied", "include path `"+pathStr+"` is not allowed by the host's path policy")
+	}
+	resolved := resolvePath(ctx.baseDir, pathStr)
+	if !ctx.includePolicy.AllowParentTraversal {
+		canonicalBase, baseErr := filepath.EvalSymlinks(ctx.baseDir)
+		canonicalTarget, targetErr := filepath.EvalSymlinks(resolved)
+		if baseErr == nil && targetErr == nil {
+			if canonicalTarget != canonicalBase && !strings.HasPrefix(canonicalTarget, canonicalBase+string(filepath.Separator)) {
+				return "", newBareError("scorium::eval::include_path_denied", "include path `"+pathStr+"` escapes the include root")
+			}
+		}
+		// realpath failed (target doesn't exist yet, dangling symlink, ...) -- fall through to the read, which will raise include_io.
+	}
+	return resolved, nil
+}
+
+func resolvePath(baseDir, p string) string {
+	if filepath.IsAbs(p) {
+		return filepath.Clean(p)
+	}
+	return filepath.Clean(filepath.Join(baseDir, p))
+}
+
+func hasParentTraversalComponent(p string) bool {
+	for _, part := range strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if part == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func execInclude(pathStr string, ctx *evalCtx, span Span) (flow, error) {
+	resolved, err := checkIncludePath(pathStr, ctx)
+	if err != nil {
+		return flow{}, err
+	}
+	canonical, err := filepath.EvalSymlinks(resolved)
+	if err != nil {
+		canonical = resolved
+	}
+	for _, c := range ctx.includeStack {
+		if c == canonical {
+			chain := strings.Join(append(append([]string{}, ctx.includeStack...), canonical), " -> ")
+			return flow{}, newBareError("scorium::eval::include_cycle", "include cycle detected: "+chain)
+		}
+	}
+	content, err := os.ReadFile(resolved)
+	if err != nil {
+		return flow{}, newBareError("scorium::eval::include_io", "failed to read include `"+pathStr+"`: "+err.Error())
+	}
+	includedDoc, err := Parse(string(content), ParseOptions{SourceName: resolved})
+	if err != nil {
+		return flow{}, newBareError("scorium::eval::include_parse", "include `"+pathStr+"` failed to parse: "+err.Error())
+	}
+	*ctx.sink = append(*ctx.sink, &IncludeEntry{Path: pathStr, Span: span})
+	includedSource := includedDoc.Source
+	if includedSource == nil {
+		includedSource = &SourceFile{Name: resolved, Text: string(content)}
+	}
+	childCtx := *ctx
+	childCtx.source = includedSource
+	childCtx.baseDir = filepath.Dir(resolved)
+	childCtx.includeStack = append(append([]string{}, ctx.includeStack...), canonical)
+	// Shares sink/variables/functions by reference and propagates
+	// `return` through an include reached from a Scorium function.
+	return evalItems(includedDoc.Items, &childCtx)
+}
+
+// checkLoopBudget enforces the total for/while iterations allowed across
+// one whole evaluation (scorium-spec §3), not per-loop.
+func checkLoopBudget(ctx *evalCtx) error {
+	ctx.budget.loopIterationsUsed++
+	if ctx.budget.loopIterationsUsed > ctx.maxLoopIterations {
+		return newBareError("scorium::eval::loop_budget_exceeded",
+			fmt.Sprintf("loop budget exceeded (%d iterations); this program may not terminate", ctx.maxLoopIterations))
+	}
+	return nil
+}
+
+func requireNumber(v Value) (float64, error) {
+	if v.Kind == VInt {
+		return float64(v.Int), nil
+	}
+	if v.Kind == VFloat {
+		return v.Float, nil
+	}
+	return 0, newBareError("scorium::eval::type_error", "expected a number, found "+v.TypeName())
+}
+
+func evalExpr(expr Expr, ctx *evalCtx) (Value, error) {
+	switch e := expr.(type) {
+	case IntExpr:
+		return IntValue(e.Value), nil
+	case FloatExpr:
+		return FloatValue(e.Value), nil
+	case BoolExpr:
+		return BoolValue(e.Value), nil
+	case NilExpr:
+		return NilValue(), nil
+	case StrExpr:
+		if e.Lit.Kind == StrLitQuoted {
+			return StringValue(e.Lit.Text), nil
+		}
+		s, err := evalBareParts(e.Lit.Parts, ctx)
+		if err != nil {
+			return Value{}, err
+		}
+		return StringValue(s), nil
+	case ColorExpr:
+		return parseColor(e.Hex), nil
+	case DurationExpr:
+		if e.Unit != "ms" && e.Unit != "s" && e.Unit != "m" {
+			return Value{}, newBareError("scorium::eval::type_error", "unknown duration unit "+e.Unit)
+		}
+		return DurationValue(e.Amount, e.Unit), nil
+	case ListExpr:
+		items := make([]Value, len(e.Items))
+		for i, it := range e.Items {
+			v, err := evalExpr(it, ctx)
+			if err != nil {
+				return Value{}, err
+			}
+			items[i] = v
+		}
+		return ListValue(items), nil
+	case IdentExpr:
+		// §1 resolution, all five steps: local/param/loop-var,
+		// @-variable, sibling leaf, host value, fallback to a literal
+		// string.
+		if v, ok := resolveLocal(ctx, e.Name); ok {
+			return v, nil
+		}
+		if v, ok := ctx.atVars[e.Name]; ok {
+			return v, nil
+		}
+		if v, ok := resolveSiblingLeaf(ctx, e.Name); ok {
+			return v, nil
+		}
+		if v, ok := ctx.hostValues[e.Name]; ok {
+			return v, nil
+		}
+		return StringValue(e.Name), nil
+	case UnaryExpr:
+		v, err := evalExpr(e.Operand, ctx)
+		if err != nil {
+			return Value{}, err
+		}
+		return evalUnary(e.Op, v)
+	case BinaryExpr:
+		return evalBinary(e.Op, e.Left, e.Right, ctx)
+	case MemberExpr:
+		return evalMember(e.Base, e.Field, ctx)
+	case CallExpr:
+		return evalCall(e.Callee, e.Args, ctx)
+	}
+	return Value{}, newBareError("scorium::eval::type_error", "unrecognized expression")
+}
+
+// evalMember handles `base.field`, uncalled. §1: if base isn't a real
+// binding, the whole base.field was always just a literal string (this
+// is how dotted bare strings like cert.pem work). If base *is* a real
+// binding, bare field access still isn't supported -- only a call
+// (.field(...)) is; see evalCall's member-callee branch.
+func evalMember(base Expr, field string, ctx *evalCtx) (Value, error) {
+	if ident, ok := base.(IdentExpr); ok && !isBound(ctx, ident.Name) {
+		return StringValue(ident.Name + "." + field), nil
+	}
+	baseVal, err := evalExpr(base, ctx)
+	if err != nil {
+		return Value{}, err
+	}
+	return Value{}, newBareError("scorium::eval::type_error",
+		fmt.Sprintf("%s has no field `%s` (only method calls like `.%s(...)` are supported)", baseVal.TypeName(), field, field))
+}
+
+func evalCall(callee Expr, argExprs []Expr, ctx *evalCtx) (Value, error) {
+	if member, ok := callee.(MemberExpr); ok {
+		baseVal, err := evalExpr(member.Base, ctx)
+		if err != nil {
+			return Value{}, err
+		}
+		argValues, err := evalExprs(argExprs, ctx)
+		if err != nil {
+			return Value{}, err
+		}
+		return callMethod(baseVal, member.Field, argValues)
+	}
+	ident, ok := callee.(IdentExpr)
+	if !ok {
+		return Value{}, newBareError("scorium::eval::type_error", "this expression is not callable")
+	}
+	fn, isFn := ctx.functions[ident.Name]
+	if !isFn {
+		// A Scorium fn of the same name takes priority over a host
+		// function -- matches scorium-rust checking its own functions
+		// map first, falling back to the host registry.
+		if hostFn, ok := ctx.hostFunctions[ident.Name]; ok {
+			argValues, err := evalExprs(argExprs, ctx)
+			if err != nil {
+				return Value{}, err
+			}
+			result, err := hostFn(argValues)
+			if err != nil {
+				return Value{}, newBareError("scorium::eval::type_error", err.Error())
+			}
+			return result, nil
+		}
+		return Value{}, newBareError("scorium::eval::unknown_function", "unknown function `"+ident.Name+"`")
+	}
+	argValues, err := evalExprs(argExprs, ctx)
+	if err != nil {
+		return Value{}, err
+	}
+	newFrame := frame{}
+	for i, paramName := range fn.Params {
+		v := NilValue()
+		if i < len(argValues) {
+			v = argValues[i]
+		}
+		newFrame[paramName] = &binding{value: v, reassignable: false}
+	}
+
+	ctx.budget.callDepth++
+	if ctx.budget.callDepth > ctx.maxFunctionCallDepth {
+		ctx.budget.callDepth--
+		return Value{}, newBareError("scorium::eval::call_depth_exceeded",
+			fmt.Sprintf("function call depth exceeded (%d); this function may recurse forever", ctx.maxFunctionCallDepth))
+	}
+	*ctx.locals = append(*ctx.locals, newFrame)
+	// entries the body produces land in the caller's current ctx.sink, same as a for/while body would
+	f, err := evalItems(fn.Body, ctx)
+	*ctx.locals = (*ctx.locals)[:len(*ctx.locals)-1]
+	ctx.budget.callDepth--
+	if err != nil {
+		return Value{}, err
+	}
+	if f.kind == flowReturn {
+		return f.value, nil
+	}
+	return NilValue(), nil
+}
+
+func evalExprs(exprs []Expr, ctx *evalCtx) ([]Value, error) {
+	values := make([]Value, len(exprs))
+	for i, e := range exprs {
+		v, err := evalExpr(e, ctx)
+		if err != nil {
+			return nil, err
+		}
+		values[i] = v
+	}
+	return values, nil
+}
+
+var colorMethods = map[string]bool{"darken": true, "lighten": true, "alpha": true}
+
+// callMethod implements color's three methods (scorium-spec §2) -- the
+// only value type with methods.
+func callMethod(base Value, field string, args []Value) (Value, error) {
+	if base.Kind != VColor {
+		return Value{}, newBareError("scorium::eval::type_error", base.TypeName()+" has no method `"+field+"`")
+	}
+	if !colorMethods[field] {
+		return Value{}, newBareError("scorium::eval::type_error", "color has no method `"+field+"`")
+	}
+	if len(args) != 1 {
+		return Value{}, newBareError("scorium::eval::type_error", "color."+field+"() expects exactly one numeric argument")
+	}
+	amount, ok := numberOf(args[0])
+	if !ok {
+		return Value{}, newBareError("scorium::eval::type_error", "color."+field+"() expects a number, found "+args[0].TypeName())
+	}
+	clamped := math.Min(1, math.Max(0, amount))
+	round := func(n float64) uint8 { return uint8(math.Round(n)) }
+	switch field {
+	case "darken":
+		scale := 1 - clamped
+		return ColorValue(round(float64(base.R)*scale), round(float64(base.G)*scale), round(float64(base.B)*scale), base.A), nil
+	case "lighten":
+		mix := func(c uint8) uint8 { return round(float64(c) + (255-float64(c))*clamped) }
+		return ColorValue(mix(base.R), mix(base.G), mix(base.B), base.A), nil
+	default: // alpha
+		return ColorValue(base.R, base.G, base.B, round(clamped*255)), nil
+	}
+}
+
+func evalBareParts(parts []BarePart, ctx *evalCtx) (string, error) {
+	var out strings.Builder
+	for _, part := range parts {
+		if part.Kind == BarePartLit {
+			out.WriteString(part.Text)
+			continue
+		}
+		bound, ok := resolveLocal(ctx, part.Name)
+		if !ok {
+			bound, ok = ctx.atVars[part.Name]
+		}
+		if !ok {
+			return "", newBareError("scorium::eval::undefined_interpolation",
+				fmt.Sprintf("`$%s` is not defined; define it first with `@%s = value`", part.Name, part.Name))
+		}
+		out.WriteString(displayValue(bound))
+	}
+	return out.String(), nil
+}
+
+// displayValue renders a value for $-interpolation into a bare string --
+// distinct from Value.String() (the CLI's human-readable form, which
+// always quotes strings) and from ColorToHex8 (the conformance
+// tagged-value encoding, which always includes alpha): interpolated
+// strings are unquoted, and a fully opaque color omits its alpha digits.
+func displayValue(v Value) string {
+	switch v.Kind {
+	case VInt:
+		return strconv.FormatInt(v.Int, 10)
+	case VFloat:
+		return formatFloatPlain(v.Float)
+	case VBool:
+		return strconv.FormatBool(v.Bool)
+	case VNil:
+		return "nil"
+	case VString:
+		return v.Str
+	case VColor:
+		if v.A != 255 {
+			return fmt.Sprintf("#%02X%02X%02X%02X", v.R, v.G, v.B, v.A)
+		}
+		return fmt.Sprintf("#%02X%02X%02X", v.R, v.G, v.B)
+	case VDuration:
+		return DurationToString(v)
+	case VList:
+		parts := make([]string, len(v.List))
+		for i, item := range v.List {
+			parts[i] = displayValue(item)
+		}
+		return "[" + strings.Join(parts, ", ") + "]"
+	}
+	return ""
+}
+
+func parseColor(hexDigits string) Value {
+	byteAt := func(s string) uint8 {
+		n, _ := strconv.ParseUint(s, 16, 8)
+		return uint8(n)
+	}
+	r := byteAt(hexDigits[0:2])
+	g := byteAt(hexDigits[2:4])
+	b := byteAt(hexDigits[4:6])
+	a := uint8(255)
+	if len(hexDigits) == 8 {
+		a = byteAt(hexDigits[6:8])
+	}
+	return ColorValue(r, g, b, a)
+}
+
+func evalUnary(op UnOp, v Value) (Value, error) {
+	if op == UnNot {
+		return BoolValue(!v.IsTruthy()), nil
+	}
+	if v.Kind == VInt {
+		neg, ok := checkedSubInt64(0, v.Int)
+		if !ok {
+			return Value{}, arithmeticOverflowError()
+		}
+		return IntValue(neg), nil
+	}
+	if v.Kind == VFloat {
+		return FloatValue(-v.Float), nil
+	}
+	return Value{}, newBareError("scorium::eval::type_error", "cannot negate a "+v.TypeName())
+}
+
+func evalBinary(op BinOp, leftExpr, rightExpr Expr, ctx *evalCtx) (Value, error) {
+	if op == BinAnd {
+		l, err := evalExpr(leftExpr, ctx)
+		if err != nil {
+			return Value{}, err
+		}
+		if l.IsTruthy() {
+			return evalExpr(rightExpr, ctx)
+		}
+		return l, nil
+	}
+	if op == BinOr {
+		l, err := evalExpr(leftExpr, ctx)
+		if err != nil {
+			return Value{}, err
+		}
+		if l.IsTruthy() {
+			return l, nil
+		}
+		return evalExpr(rightExpr, ctx)
+	}
+	l, err := evalExpr(leftExpr, ctx)
+	if err != nil {
+		return Value{}, err
+	}
+	r, err := evalExpr(rightExpr, ctx)
+	if err != nil {
+		return Value{}, err
+	}
+	if op == BinEq || op == BinNotEq {
+		eq := valuesEqual(l, r)
+		if op == BinNotEq {
+			eq = !eq
+		}
+		return BoolValue(eq), nil
+	}
+	if op == BinLt || op == BinGt || op == BinLte || op == BinGte {
+		result, err := compare(op, l, r)
+		if err != nil {
+			return Value{}, err
+		}
+		return BoolValue(result), nil
+	}
+	return arith(op, l, r)
+}
+
+func numberOf(v Value) (float64, bool) {
+	if v.Kind == VInt {
+		return float64(v.Int), true
+	}
+	if v.Kind == VFloat {
+		return v.Float, true
+	}
+	return 0, false
+}
+
+const i64MinAsF64 = -9223372036854775808.0
+const i64MaxPlusOneAsF64 = 9223372036854775808.0
+
+// compareIntFloat is exact Int/Float ordering (scorium-spec §2): never
+// casts the integer to float64 first. ok is false for an incomparable
+// pair (NaN).
+func compareIntFloat(i int64, f float64) (result int, ok bool) {
+	if math.IsNaN(f) {
+		return 0, false
+	}
+	if f < i64MinAsF64 {
+		return 1, true
+	}
+	if f >= i64MaxPlusOneAsF64 {
+		return -1, true
+	}
+	truncated := int64(math.Trunc(f))
+	if i == truncated {
+		fract := f - math.Trunc(f)
+		if fract > 0 {
+			return -1, true
+		}
+		if fract < 0 {
+			return 1, true
+		}
+		return 0, true
+	}
+	if i < truncated {
+		return -1, true
+	}
+	return 1, true
+}
+
+type orderResult uint8
+
+const (
+	orderIncomparable orderResult = iota
+	orderUnordered
+	orderLess
+	orderEqual
+	orderGreater
+)
+
+func orderFromInt(n int) orderResult {
+	if n < 0 {
+		return orderLess
+	}
+	if n > 0 {
+		return orderGreater
+	}
+	return orderEqual
+}
+
+func ordering(l, r Value) orderResult {
+	if l.Kind == VInt && r.Kind == VInt {
+		if l.Int < r.Int {
+			return orderLess
+		}
+		if l.Int > r.Int {
+			return orderGreater
+		}
+		return orderEqual
+	}
+	if l.Kind == VFloat && r.Kind == VFloat {
+		if math.IsNaN(l.Float) || math.IsNaN(r.Float) {
+			return orderUnordered
+		}
+		if l.Float < r.Float {
+			return orderLess
+		}
+		if l.Float > r.Float {
+			return orderGreater
+		}
+		return orderEqual
+	}
+	if l.Kind == VInt && r.Kind == VFloat {
+		res, ok := compareIntFloat(l.Int, r.Float)
+		if !ok {
+			return orderUnordered
+		}
+		return orderFromInt(res)
+	}
+	if l.Kind == VFloat && r.Kind == VInt {
+		res, ok := compareIntFloat(r.Int, l.Float)
+		if !ok {
+			return orderUnordered
+		}
+		return orderFromInt(-res)
+	}
+	if l.Kind == VString && r.Kind == VString {
+		if l.Str < r.Str {
+			return orderLess
+		}
+		if l.Str > r.Str {
+			return orderGreater
+		}
+		return orderEqual
+	}
+	return orderIncomparable
+}
+
+func compare(op BinOp, l, r Value) (bool, error) {
+	o := ordering(l, r)
+	if o == orderIncomparable {
+		return false, newBareError("scorium::eval::type_error", "cannot compare "+l.TypeName()+" and "+r.TypeName())
+	}
+	if o == orderUnordered {
+		return false, nil // NaN: every ordered comparison is false
+	}
+	switch op {
+	case BinLt:
+		return o == orderLess, nil
+	case BinGt:
+		return o == orderGreater, nil
+	case BinLte:
+		return o == orderLess || o == orderEqual, nil
+	default: // BinGte
+		return o == orderGreater || o == orderEqual, nil
+	}
+}
+
+// valuesEqual is runtime equality per scorium-spec §2: exact for
+// Int/Float pairs, false for other mismatched-type pairs (not an
+// error), NaN unequal to itself.
+func valuesEqual(l, r Value) bool {
+	if l.Kind == VInt && r.Kind == VFloat {
+		res, ok := compareIntFloat(l.Int, r.Float)
+		return ok && res == 0
+	}
+	if l.Kind == VFloat && r.Kind == VInt {
+		res, ok := compareIntFloat(r.Int, l.Float)
+		return ok && res == 0
+	}
+	if l.Kind != r.Kind {
+		return false
+	}
+	switch l.Kind {
+	case VInt:
+		return l.Int == r.Int
+	case VFloat:
+		return l.Float == r.Float
+	case VBool:
+		return l.Bool == r.Bool
+	case VNil:
+		return true
+	case VString:
+		return l.Str == r.Str
+	case VColor:
+		return l.R == r.R && l.G == r.G && l.B == r.B && l.A == r.A
+	case VDuration:
+		return l.DurationAmount == r.DurationAmount && l.DurationUnit == r.DurationUnit
+	case VList:
+		if len(l.List) != len(r.List) {
+			return false
+		}
+		for i := range l.List {
+			if !valuesEqual(l.List[i], r.List[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func int64EuclidMod(a, b int64) int64 {
+	r := a % b
+	if r < 0 {
+		if b < 0 {
+			r -= b
+		} else {
+			r += b
+		}
+	}
+	return r
+}
+
+func float64EuclidMod(a, b float64) float64 {
+	r := math.Mod(a, b)
+	if r < 0 {
+		r += math.Abs(b)
+	}
+	return r
+}
+
+func arithmeticOverflowError() error {
+	return newBareError("scorium::eval::arithmetic_overflow", "integer arithmetic overflowed the 64-bit signed range")
+}
+
+func divisionByZeroError() error {
+	return newBareError("scorium::eval::division_by_zero", "division by zero")
+}
+
+func arith(op BinOp, l, r Value) (Value, error) {
+	if l.Kind == VInt && r.Kind == VInt {
+		switch op {
+		case BinAdd:
+			v, ok := checkedAddInt64(l.Int, r.Int)
+			if !ok {
+				return Value{}, arithmeticOverflowError()
+			}
+			return IntValue(v), nil
+		case BinSub:
+			v, ok := checkedSubInt64(l.Int, r.Int)
+			if !ok {
+				return Value{}, arithmeticOverflowError()
+			}
+			return IntValue(v), nil
+		case BinMul:
+			v, ok := checkedMulInt64(l.Int, r.Int)
+			if !ok {
+				return Value{}, arithmeticOverflowError()
+			}
+			return IntValue(v), nil
+		case BinMod:
+			if r.Int == 0 {
+				return Value{}, divisionByZeroError()
+			}
+			if r.Int == -1 {
+				// mirrors scorium-rust: avoids the i64::MIN / -1 overflow case
+				return IntValue(0), nil
+			}
+			return IntValue(int64EuclidMod(l.Int, r.Int)), nil
+		case BinDiv:
+			if r.Int == 0 {
+				return Value{}, divisionByZeroError()
+			}
+			return FloatValue(float64(l.Int) / float64(r.Int)), nil
+		}
+	}
+	ln, lok := numberOf(l)
+	rn, rok := numberOf(r)
+	if lok && rok {
+		switch op {
+		case BinAdd:
+			return FloatValue(ln + rn), nil
+		case BinSub:
+			return FloatValue(ln - rn), nil
+		case BinMul:
+			return FloatValue(ln * rn), nil
+		case BinDiv:
+			if rn == 0 {
+				return Value{}, divisionByZeroError()
+			}
+			return FloatValue(ln / rn), nil
+		case BinMod:
+			if rn == 0 {
+				return Value{}, divisionByZeroError()
+			}
+			return FloatValue(float64EuclidMod(ln, rn)), nil
+		}
+	}
+	return Value{}, newBareError("scorium::eval::type_error", "cannot apply arithmetic to "+l.TypeName()+" and "+r.TypeName())
+}
