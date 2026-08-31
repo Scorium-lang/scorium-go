@@ -33,7 +33,7 @@ jobs:
         shell: bash
         run: test -z "$(gofmt -l .)"
 
-      - name: Test (34/34 scorium-spec conformance fixtures)
+      - name: Test (55/56 scorium-spec conformance fixtures; 1 Lua-required case capability-skipped)
         run: go test ./...
 
       - name: Vet
@@ -41,3 +41,60 @@ jobs:
 
       - name: Build
         run: go build ./...
+
+  release:
+    name: tag and create a release
+    needs: [test]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: scorium-go-release
+      cancel-in-progress: false
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Determine the module version
+        id: release
+        run: |
+          version="$(grep -oP '(?<=PackageVersion = ")[^"]+' version.go)"
+          if [ -z "$version" ]; then
+            echo "could not find PackageVersion in version.go" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Create version tag and GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          tag="v${RELEASE_VERSION}"
+
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "GitHub Release $tag already exists; skipping."
+            exit 0
+          fi
+
+          notes_file="${RUNNER_TEMP}/scorium-go-release-notes.md"
+          if ! awk -v heading="## [${RELEASE_VERSION}]" '
+            index($0, heading) == 1 { found = 1; next }
+            found && /^## / { exit }
+            found { print }
+            END { if (!found) exit 2 }
+          ' CHANGELOG.md > "$notes_file"; then
+            echo "CHANGELOG.md has no section for ${RELEASE_VERSION}." >&2
+            exit 1
+          fi
+
+          if ! grep --quiet '[^[:space:]]' "$notes_file"; then
+            echo "CHANGELOG.md section for ${RELEASE_VERSION} is empty." >&2
+            exit 1
+          fi
+
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "scorium-go $tag" --notes-file "$notes_file"

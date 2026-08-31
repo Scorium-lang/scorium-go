@@ -9,6 +9,8 @@ versions.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-08-31
+
 ### Added
 
 - Initial `scorium-go` implementation: a direct port of `scorium-js`'s
@@ -26,15 +28,23 @@ versions.
   its full application suite with expressions and contained includes.
 - No `script { }` execution -- deliberately frozen at Core scope; see
   `docs/ROADMAP.md` and `scorium-spec/spec/07-conformance-levels.md`.
-- `docs/API_STABILITY.md`, documenting the (not yet tagged) versioning and
-  deprecation policy ahead of the first release.
+- `docs/API_STABILITY.md`, documenting the versioning and deprecation policy.
 - `IncludeResolver`, letting a host override `include "..."` resolution
   for content that isn't (only) on local disk. `IncludePolicy`'s
   containment checks still apply when no resolver is set (the default,
   unchanged behavior).
+- `PackageVersion`, this module's own release version, independent of
+  `SCORIUM_LANGUAGE_VERSION`. CI now tags and creates a GitHub Release
+  automatically when it changes on `main` -- see `CONTRIBUTING.md`
+  "Maintainer release process".
 
 ### Fixed
 
 - Reserved words are rejected consistently in every name position.
 - Schema headers, required-key ordering, and CLI usage exit status match the
   Rust and JavaScript implementations.
+- `scorium --version` reports this module's own release version instead of
+  the Scorium language version it implements.
+
+[Unreleased]: https://github.com/Scorium-lang/scorium-go/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/Scorium-lang/scorium-go/releases/tag/v0.1.0

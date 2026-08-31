@@ -87,6 +87,26 @@ Write clear commit messages in the imperative mood ("add color darken
 method", not "added"). Keep history readable; the maintainers may squash
 or rebase before merging.
 
+## Maintainer release process
+
+Update `PackageVersion` in `version.go` (independent of
+`SCORIUM_LANGUAGE_VERSION`, the language version this module implements),
+and move the release notes into a non-empty
+`## [<PackageVersion>] - YYYY-MM-DD` section in `CHANGELOG.md`, then merge or
+push the release commit to `main`.
+
+Unlike `scorium-rs`/`scorium-js`, there is no package registry step: a Go
+module is "published" simply by a Git tag existing, discovered lazily by
+`go get`/the Go module proxy. Once formatting, vet, tests, and the build
+pass, CI checks whether a `v<PackageVersion>` GitHub Release already exists.
+If not, it creates that tag (at the release commit) and a GitHub Release
+whose body is copied from that version's changelog section -- a missing or
+empty section fails release creation. Documentation-only pushes and an
+unchanged `PackageVersion` do not create tags or releases.
+
+The release job has GitHub `contents: write` only, to create the tag and
+Release; it needs no registry token, since there is no registry.
+
 ## Licensing of contributions
 
 By submitting a pull request, you agree to
