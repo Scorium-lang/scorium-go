@@ -46,7 +46,7 @@ func run(argv []string) int {
 		return 0
 	}
 	if command == "--version" {
-		fmt.Println(scorium.SCORIUM_LANGUAGE_VERSION)
+		fmt.Println(scorium.PackageVersion)
 		return 0
 	}
 
