@@ -17,6 +17,37 @@ type IncludePolicy struct {
 	AllowParentTraversal bool
 }
 
+// ResolvedInclude is the result of resolving one `include "path"` against
+// a base: a canonical Key identifying the target (used for cycle
+// detection and as the include entry's resolved path) and the Base that
+// nested includes found inside it should resolve against next. For the
+// built-in filesystem resolution these are the resolved file's path and
+// its containing directory, respectively -- a custom resolver is free to
+// give both any meaning suited to its own address space.
+type ResolvedInclude struct {
+	Key  string
+	Base string
+}
+
+// IncludeResolver is a host-supplied alternative to filesystem-backed
+// `include "..."` resolution, for content that isn't (only) on local
+// disk -- content addressed by URL, stored in a database, or held as
+// unsaved editor buffers. Overrides IncludePolicy's containment/
+// traversal checks entirely: a custom resolver owns its own path-safety
+// policy.
+//
+// When EvalOptions.IncludeResolver is nil (the default), `include`
+// resolves against the local filesystem exactly as it always has,
+// honoring IncludePolicy.
+type IncludeResolver interface {
+	// Resolve resolves path (as written in `include "path"`) against
+	// base. A returned error raises scorium::eval::include_path_denied.
+	Resolve(base, path string) (ResolvedInclude, error)
+	// Load loads the content behind a key previously returned by
+	// Resolve. A returned error raises scorium::eval::include_io.
+	Load(key string) (string, error)
+}
+
 // SandboxOptions are required-but-defaults-open resource limits
 // (scorium-spec §3/§6): existence, configurability, and the error path
 // are normative; these default values are scorium-rust's own, not
@@ -48,7 +79,10 @@ type EvalOptions struct {
 	// source with no file of its own.
 	BaseDir       string
 	IncludePolicy *IncludePolicy
-	Sandbox       *SandboxOptions
+	// IncludeResolver overrides filesystem-backed `include` resolution
+	// when set. See IncludeResolver.
+	IncludeResolver IncludeResolver
+	Sandbox         *SandboxOptions
 	// HostFunctions is reachable via f(args) calls -- identifier-
 	// resolution step 4 is host *values*, not functions; see HostValues.
 	HostFunctions map[string]HostFunction
@@ -105,6 +139,7 @@ type evalCtx struct {
 	// does the same).
 	baseDir              string
 	includePolicy        IncludePolicy
+	includeResolver      IncludeResolver
 	includeStack         []string
 	maxLoopIterations    int
 	maxFunctionCallDepth int
@@ -161,6 +196,7 @@ func Evaluate(doc *Document, options EvalOptions) ([]Entry, error) {
 		sink:                 &sink,
 		baseDir:              baseDir,
 		includePolicy:        includePolicy,
+		includeResolver:      options.IncludeResolver,
 		maxLoopIterations:    sandbox.MaxLoopIterations,
 		maxFunctionCallDepth: sandbox.MaxFunctionCallDepth,
 		budget:               &evalBudget{},
@@ -540,7 +576,44 @@ func hasParentTraversalComponent(p string) bool {
 	return false
 }
 
+func execIncludeViaResolver(resolver IncludeResolver, pathStr string, ctx *evalCtx, span Span) (flow, error) {
+	if !ctx.includePolicy.Enabled {
+		return flow{}, newBareError("scorium::eval::includes_disabled", "`include` is disabled by the host application")
+	}
+	resolved, err := resolver.Resolve(ctx.baseDir, pathStr)
+	if err != nil {
+		return flow{}, newBareError("scorium::eval::include_path_denied", "include path `"+pathStr+"` was denied by the host resolver")
+	}
+	for _, c := range ctx.includeStack {
+		if c == resolved.Key {
+			chain := strings.Join(append(append([]string{}, ctx.includeStack...), resolved.Key), " -> ")
+			return flow{}, newBareError("scorium::eval::include_cycle", "include cycle detected: "+chain)
+		}
+	}
+	content, err := resolver.Load(resolved.Key)
+	if err != nil {
+		return flow{}, newBareError("scorium::eval::include_io", "failed to read include `"+pathStr+"`: "+err.Error())
+	}
+	includedDoc, err := Parse(content, ParseOptions{SourceName: resolved.Key})
+	if err != nil {
+		return flow{}, newBareError("scorium::eval::include_parse", "include `"+pathStr+"` failed to parse: "+err.Error())
+	}
+	*ctx.sink = append(*ctx.sink, &IncludeEntry{Path: pathStr, Span: span})
+	includedSource := includedDoc.Source
+	if includedSource == nil {
+		includedSource = &SourceFile{Name: resolved.Key, Text: content}
+	}
+	childCtx := *ctx
+	childCtx.source = includedSource
+	childCtx.baseDir = resolved.Base
+	childCtx.includeStack = append(append([]string{}, ctx.includeStack...), resolved.Key)
+	return evalItems(includedDoc.Items, &childCtx)
+}
+
 func execInclude(pathStr string, ctx *evalCtx, span Span) (flow, error) {
+	if ctx.includeResolver != nil {
+		return execIncludeViaResolver(ctx.includeResolver, pathStr, ctx, span)
+	}
 	resolved, err := checkIncludePath(pathStr, ctx)
 	if err != nil {
 		return flow{}, err

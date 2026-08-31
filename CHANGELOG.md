@@ -28,6 +28,10 @@ versions.
   `docs/ROADMAP.md` and `scorium-spec/spec/07-conformance-levels.md`.
 - `docs/API_STABILITY.md`, documenting the (not yet tagged) versioning and
   deprecation policy ahead of the first release.
+- `IncludeResolver`, letting a host override `include "..."` resolution
+  for content that isn't (only) on local disk. `IncludePolicy`'s
+  containment checks still apply when no resolver is set (the default,
+  unchanged behavior).
 
 ### Fixed
 

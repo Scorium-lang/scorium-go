@@ -97,6 +97,60 @@ func TestIncludeCycleIsDetected(t *testing.T) {
 	}
 }
 
+// mapResolver is a minimal in-memory IncludeResolver: keys are plain
+// names (no directories), and Resolve just looks the target up
+// directly -- demonstrating that a resolver owns its own addressing
+// scheme entirely, unrelated to filesystem paths.
+type mapResolver map[string]string
+
+func (m mapResolver) Resolve(_, path string) (scorium.ResolvedInclude, error) {
+	if _, ok := m[path]; !ok {
+		return scorium.ResolvedInclude{}, errors.New("no such virtual document `" + path + "`")
+	}
+	return scorium.ResolvedInclude{Key: path, Base: path}, nil
+}
+
+func (m mapResolver) Load(key string) (string, error) {
+	text, ok := m[key]
+	if !ok {
+		return "", errors.New("no such virtual document `" + key + "`")
+	}
+	return text, nil
+}
+
+func TestIncludeResolverReadsFromANonFilesystemSource(t *testing.T) {
+	doc := mustParse(t, `include "child"`)
+	entries, err := scorium.Evaluate(doc, scorium.EvalOptions{IncludeResolver: mapResolver{"child": "value = 1\n"}})
+	if err != nil {
+		t.Fatalf("evaluate: %v", err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 entries (include + leaf), got %d", len(entries))
+	}
+	leaf, ok := entries[1].(*scorium.LeafEntry)
+	if !ok || leaf.Key != "value" || leaf.Value.Kind != scorium.VInt || leaf.Value.Int != 1 {
+		t.Fatalf("expected value = 1, got %+v", entries[1])
+	}
+}
+
+func TestIncludeResolverDenialIsIncludePathDenied(t *testing.T) {
+	doc := mustParse(t, `include "missing"`)
+	_, err := scorium.Evaluate(doc, scorium.EvalOptions{IncludeResolver: mapResolver{}})
+	var se *scorium.ScoriumError
+	if !errors.As(err, &se) || se.Code != "scorium::eval::include_path_denied" {
+		t.Fatalf("expected scorium::eval::include_path_denied, got %v", err)
+	}
+}
+
+func TestIncludeResolverCycleIsDetected(t *testing.T) {
+	doc := mustParse(t, `include "a"`)
+	_, err := scorium.Evaluate(doc, scorium.EvalOptions{IncludeResolver: mapResolver{"a": `include "a"`}})
+	var se *scorium.ScoriumError
+	if !errors.As(err, &se) || se.Code != "scorium::eval::include_cycle" {
+		t.Fatalf("expected scorium::eval::include_cycle, got %v", err)
+	}
+}
+
 func TestLoopBudgetExceeded(t *testing.T) {
 	doc := mustParse(t, "local n = 0\nwhile true do\n    n = n + 1\nend")
 	limit := 16

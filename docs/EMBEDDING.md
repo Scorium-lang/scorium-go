@@ -226,6 +226,34 @@ cycles are always detected.
 a goroutine or during configuration loading rather than in a
 latency-sensitive request path.
 
+### Non-filesystem includes
+
+A host whose content isn't (only) on local disk -- addressed by URL, held
+in a database, or open as unsaved editor buffers -- can override `include`
+resolution entirely by implementing `IncludeResolver` and setting
+`EvalOptions.IncludeResolver`, bypassing `IncludePolicy` entirely (a
+resolver owns its own path-safety policy):
+
+```go
+type myResolver struct{ /* e.g. a handle to your document store */ }
+
+func (r myResolver) Resolve(base, path string) (scorium.ResolvedInclude, error) {
+    // Combine base and path however your address space works. Key
+    // identifies the target for cycle detection; Base is what nested
+    // includes inside it will resolve against next. A returned error
+    // denies the include (scorium::eval::include_path_denied).
+    return scorium.ResolvedInclude{Key: /* ... */ path, Base: /* ... */ path}, nil
+}
+
+func (r myResolver) Load(key string) (string, error) {
+    return myDocumentStore.Get(key) // scorium::eval::include_io on error
+}
+
+entries, err := scorium.Evaluate(doc, scorium.EvalOptions{IncludeResolver: myResolver{}})
+```
+
+`IncludePolicy.Enabled` still gates `include` on or off either way.
+
 ## 6. Resource limits
 
 ```go
@@ -275,7 +303,7 @@ A host can implement transactional reloads with the staged API:
 | `SCORIUM_LANGUAGE_VERSION` | Implemented language revision |
 | `Document`, `Item`, `Expr` and related types | AST inspection |
 | `Entry`, `Value` | Evaluation output |
-| `IncludePolicy`, `SandboxOptions` | Host policy |
+| `IncludePolicy`, `IncludeResolver`, `SandboxOptions` | Host policy |
 | `HostFunction` | Host call contract |
 | `ScoriumError` | Diagnostic error type |
 | `schema.Schema`, `schema.NodeSchema`, `schema.SchemaError`, `schema.NewCustomType`, `schema.ListOf` | Schema validation |
