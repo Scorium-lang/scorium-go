@@ -44,7 +44,7 @@ func (e *IncludeEntry) EntrySpan() Span { return e.Span }
 // scorium-rust's Entry::HostCall and scorium-js's hostCall entry kind.
 // A call to a Scorium fn this way produces no such entry, only what the
 // fn body itself emits. Host-integration entries are outside the
-// 0.2.0 conformance corpus's scope (scorium-spec's conformance/README.md)
+// 0.2.1 conformance corpus's scope (scorium-spec's conformance/README.md)
 // -- this is an implementation capability, not conformance-mandated
 // behavior, ported for consistency with the other two implementations.
 type HostCallEntry struct {

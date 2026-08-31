@@ -1,22 +1,72 @@
 // Package conformance runs scorium-go against scorium-spec's shared
-// conformance fixture corpus, vendored under fixtures/v0.2.0 (scorium-spec
+// conformance fixture corpus, vendored under fixtures/v0.2.1 (scorium-spec
 // has no GitHub repo of its own to check out from CI yet, matching
 // scorium-js's fixtures/ vendoring pattern exactly). Set
 // SCORIUM_SPEC_FIXTURES to a live scorium-spec checkout's
-// conformance/v0.2.0 directory to test against that instead (see
+// conformance/v0.2.1 directory to test against that instead (see
 // scorium-spec/conformance/README.md for the fixture encoding this file
 // decodes).
 package conformance
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"testing"
 
 	scorium "github.com/Scorium-lang/scorium-go"
+	"github.com/Scorium-lang/scorium-go/schema"
 )
+
+type schemaValueType struct {
+	Builtin string
+	List    *schemaValueType
+}
+
+func (v *schemaValueType) UnmarshalJSON(data []byte) error {
+	var builtin string
+	if err := json.Unmarshal(data, &builtin); err == nil {
+		v.Builtin = builtin
+		return nil
+	}
+	var list struct {
+		List json.RawMessage `json:"list"`
+	}
+	if err := json.Unmarshal(data, &list); err != nil || list.List == nil {
+		return fmt.Errorf("invalid schema value type")
+	}
+	v.List = &schemaValueType{}
+	return json.Unmarshal(list.List, v.List)
+}
+
+type schemaKeyFixture struct {
+	Type     schemaValueType `json:"type"`
+	Required bool            `json:"required"`
+}
+
+type schemaNodeFixture struct {
+	Keys               map[string]schemaKeyFixture  `json:"keys"`
+	Nodes              map[string]schemaNodeFixture `json:"nodes"`
+	AllowUnknownKeys   bool                         `json:"allow_unknown_keys"`
+	DuplicateKeyPolicy string                       `json:"duplicate_key_policy"`
+	AllowedHeaders     []*string                    `json:"allowed_headers"`
+}
+
+type schemaFixture struct {
+	RootKeys          map[string]schemaKeyFixture  `json:"root_keys"`
+	Nodes             map[string]schemaNodeFixture `json:"nodes"`
+	AllowUnknownNodes bool                         `json:"allow_unknown_nodes"`
+}
+
+type expectedSchemaError struct {
+	Code       string `json:"code"`
+	Node       string `json:"node"`
+	Key        string `json:"key"`
+	Suggestion string `json:"suggestion"`
+}
 
 type fixture struct {
 	Name        string            `json:"name"`
@@ -27,9 +77,16 @@ type fixture struct {
 	ExpectError *struct {
 		Code string `json:"code"`
 	} `json:"expect_error"`
-	Options *struct {
-		MaxLoopIterations    *int `json:"max_loop_iterations"`
-		MaxFunctionCallDepth *int `json:"max_function_call_depth"`
+	Requires     []string              `json:"requires"`
+	Excludes     []string              `json:"excludes"`
+	Schema       *schemaFixture        `json:"schema"`
+	ExpectValid  *bool                 `json:"expect_valid"`
+	ExpectErrors []expectedSchemaError `json:"expect_errors"`
+	Options      *struct {
+		MaxLoopIterations    *int  `json:"max_loop_iterations"`
+		MaxFunctionCallDepth *int  `json:"max_function_call_depth"`
+		IncludesEnabled      *bool `json:"includes_enabled"`
+		AllowParentTraversal *bool `json:"allow_parent_traversal"`
 	} `json:"options"`
 	Input  *string `json:"input"`
 	Output *string `json:"output"`
@@ -40,7 +97,7 @@ func fixturesRoot(t *testing.T) string {
 	if dir := os.Getenv("SCORIUM_SPEC_FIXTURES"); dir != "" {
 		return dir
 	}
-	root, err := filepath.Abs("../fixtures/v0.2.0")
+	root, err := filepath.Abs("../fixtures/v0.2.1")
 	if err != nil {
 		t.Fatalf("resolve default fixtures root: %v", err)
 	}
@@ -53,7 +110,7 @@ func TestConformance(t *testing.T) {
 		t.Skipf("fixtures not found at %s (set SCORIUM_SPEC_FIXTURES): %v", root, err)
 	}
 
-	categories := []string{"values", "evaluation", "diagnostics", "sandbox", "formatter"}
+	categories := []string{"values", "evaluation", "diagnostics", "sandbox", "formatter", "schema"}
 	total := 0
 	for _, category := range categories {
 		dir := filepath.Join(root, category)
@@ -85,9 +142,16 @@ func runFixture(t *testing.T, path string) {
 	if err := json.Unmarshal(data, &fx); err != nil {
 		t.Fatalf("decode fixture: %v", err)
 	}
+	if skipForCapabilities(fx, map[string]bool{}) {
+		t.Skip("fixture capability filter does not match scorium-go")
+	}
 
 	if fx.Input != nil {
 		runFormatterFixture(t, fx)
+		return
+	}
+	if fx.Schema != nil {
+		runSchemaFixture(t, fx)
 		return
 	}
 
@@ -110,6 +174,16 @@ func runFixture(t *testing.T, path string) {
 			sandbox.MaxFunctionCallDepth = *fx.Options.MaxFunctionCallDepth
 		}
 		options.Sandbox = sandbox
+		if fx.Options.IncludesEnabled != nil || fx.Options.AllowParentTraversal != nil {
+			policy := &scorium.IncludePolicy{Enabled: true, AllowParentTraversal: false}
+			if fx.Options.IncludesEnabled != nil {
+				policy.Enabled = *fx.Options.IncludesEnabled
+			}
+			if fx.Options.AllowParentTraversal != nil {
+				policy.AllowParentTraversal = *fx.Options.AllowParentTraversal
+			}
+			options.IncludePolicy = policy
+		}
 	}
 
 	entries, err := scorium.Evaluate(doc, options)
@@ -125,6 +199,118 @@ func runFixture(t *testing.T, path string) {
 	}
 	got := entriesToJSON(entries)
 	assertJSONEqual(t, fx.Expect, got)
+}
+
+func skipForCapabilities(fx fixture, capabilities map[string]bool) bool {
+	for _, required := range fx.Requires {
+		if !capabilities[required] {
+			return true
+		}
+	}
+	for _, excluded := range fx.Excludes {
+		if capabilities[excluded] {
+			return true
+		}
+	}
+	return false
+}
+
+func runSchemaFixture(t *testing.T, fx fixture) {
+	t.Helper()
+	doc, err := scorium.Parse(*fx.Source, scorium.ParseOptions{SourceName: "<fixture>"})
+	if err != nil {
+		t.Fatalf("parse schema fixture: %v", err)
+	}
+	entries, err := scorium.Evaluate(doc, scorium.EvalOptions{})
+	if err != nil {
+		t.Fatalf("evaluate schema fixture: %v", err)
+	}
+	builder := schema.NewSchemaBuilder().AllowUnknownNodes(fx.Schema.AllowUnknownNodes)
+	for _, name := range sortedFixtureKeys(fx.Schema.RootKeys) {
+		key := fx.Schema.RootKeys[name]
+		if key.Required {
+			builder.RequiredKey(name, buildSchemaValueType(t, key.Type))
+		} else {
+			builder.Key(name, buildSchemaValueType(t, key.Type))
+		}
+	}
+	for _, name := range sortedFixtureKeys(fx.Schema.Nodes) {
+		builder.Node(name, buildNodeSchema(t, fx.Schema.Nodes[name]))
+	}
+	result := builder.Build().Validate(entries, schema.ValidateOptions{Source: doc.Source})
+	if fx.ExpectValid != nil {
+		if !result.IsValid() {
+			t.Fatalf("expected valid schema result, got %v", result.Errors)
+		}
+		return
+	}
+	if len(result.Errors) != len(fx.ExpectErrors) {
+		t.Fatalf("expected %d schema errors, got %d: %v", len(fx.ExpectErrors), len(result.Errors), result.Errors)
+	}
+	for i, want := range fx.ExpectErrors {
+		got := result.Errors[i]
+		if got.Code != want.Code || (want.Node != "" && got.Node != want.Node) ||
+			(want.Key != "" && got.Key != want.Key) || (want.Suggestion != "" && got.Suggestion != want.Suggestion) {
+			t.Fatalf("schema error %d mismatch: want %+v, got code=%s node=%q key=%q suggestion=%q", i, want, got.Code, got.Node, got.Key, got.Suggestion)
+		}
+	}
+}
+
+func buildNodeSchema(t *testing.T, fixture schemaNodeFixture) *schema.NodeSchema {
+	t.Helper()
+	builder := schema.NewNodeSchemaBuilder().AllowUnknownKeys(fixture.AllowUnknownKeys)
+	if fixture.DuplicateKeyPolicy != "" {
+		builder.SetDuplicateKeyPolicy(schema.DuplicateKeyPolicy(fixture.DuplicateKeyPolicy))
+	}
+	if fixture.AllowedHeaders != nil {
+		allowed := append([]*string(nil), fixture.AllowedHeaders...)
+		builder.Header(func(header *string) (bool, string) {
+			for _, candidate := range allowed {
+				if candidate == nil && header == nil || candidate != nil && header != nil && *candidate == *header {
+					return true, ""
+				}
+			}
+			return false, "header is not allowed by the fixture"
+		})
+	}
+	for _, name := range sortedFixtureKeys(fixture.Keys) {
+		key := fixture.Keys[name]
+		if key.Required {
+			builder.RequiredKey(name, buildSchemaValueType(t, key.Type))
+		} else {
+			builder.Key(name, buildSchemaValueType(t, key.Type))
+		}
+	}
+	for _, name := range sortedFixtureKeys(fixture.Nodes) {
+		builder.Node(name, buildNodeSchema(t, fixture.Nodes[name]))
+	}
+	return builder.Build()
+}
+
+func buildSchemaValueType(t *testing.T, value schemaValueType) schema.ValueType {
+	t.Helper()
+	if value.List != nil {
+		return schema.ListOf(buildSchemaValueType(t, *value.List))
+	}
+	builtins := map[string]schema.BuiltinType{
+		"any": schema.TypeAny, "boolean": schema.TypeBoolean, "color": schema.TypeColor,
+		"duration": schema.TypeDuration, "float": schema.TypeFloat, "integer": schema.TypeInteger,
+		"string": schema.TypeString,
+	}
+	result, ok := builtins[value.Builtin]
+	if !ok {
+		t.Fatalf("unknown schema value type %q", value.Builtin)
+	}
+	return result
+}
+
+func sortedFixtureKeys[V any](values map[string]V) []string {
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 // loadFixtureSource returns the entry source text and its resolved
