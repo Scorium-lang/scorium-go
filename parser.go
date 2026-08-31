@@ -73,6 +73,21 @@ func (p *parser) expect(kind TokenKind) (Token, error) {
 	return p.advance(), nil
 }
 
+func isReservedWordToken(kind TokenKind) bool {
+	return kind == TokBool || kind == TokNil || kind >= TokAnd && kind <= TokScript
+}
+
+func (p *parser) expectName(context string) (Token, error) {
+	tok := p.peek()
+	if tok.Kind == TokIdent {
+		return p.advance(), nil
+	}
+	if isReservedWordToken(tok.Kind) {
+		return Token{}, p.fail("scorium::parse::reserved_word", "`"+tok.Text+"` is a reserved word, not "+context, tok)
+	}
+	return Token{}, p.fail("scorium::parse::unexpected_token", "expected "+context+", found "+tokenKindName(tok.Kind)+" ("+strconv.Quote(tok.Text)+") at offset "+strconv.Itoa(tok.Pos), tok)
+}
+
 func (p *parser) parseDocument() (*Document, error) {
 	items, trailing, err := p.parseItemsAndTrailing([]TokenKind{TokEOF})
 	if err != nil {
@@ -219,7 +234,7 @@ func (p *parser) parseItemInner() (Item, error) {
 	switch p.peek().Kind {
 	case TokAt:
 		p.advance()
-		nameTok, err := p.expect(TokIdent)
+		nameTok, err := p.expectName("a variable name")
 		if err != nil {
 			return nil, err
 		}
@@ -239,7 +254,7 @@ func (p *parser) parseItemInner() (Item, error) {
 		return p.parseWhile()
 	case TokLocal:
 		p.advance()
-		nameTok, err := p.expect(TokIdent)
+		nameTok, err := p.expectName("a local name")
 		if err != nil {
 			return nil, err
 		}
@@ -280,7 +295,7 @@ func (p *parser) parseItemInner() (Item, error) {
 		return &ScriptBlock{Raw: bodyTok.ScriptRaw}, nil
 	}
 
-	nameTok, err := p.expect(TokIdent)
+	nameTok, err := p.expectName("a key or node name")
 	if err != nil {
 		return nil, err
 	}
@@ -374,7 +389,7 @@ func (p *parser) parseFor() (Item, error) {
 	if _, err := p.expect(TokFor); err != nil {
 		return nil, err
 	}
-	varTok, err := p.expect(TokIdent)
+	varTok, err := p.expectName("a loop variable")
 	if err != nil {
 		return nil, err
 	}
@@ -438,7 +453,7 @@ func (p *parser) parseFnDef() (Item, error) {
 	if _, err := p.expect(TokFn); err != nil {
 		return nil, err
 	}
-	nameTok, err := p.expect(TokIdent)
+	nameTok, err := p.expectName("a function name")
 	if err != nil {
 		return nil, err
 	}
@@ -447,14 +462,14 @@ func (p *parser) parseFnDef() (Item, error) {
 	}
 	var params []string
 	if p.peek().Kind != TokRParen {
-		first, err := p.expect(TokIdent)
+		first, err := p.expectName("a function parameter")
 		if err != nil {
 			return nil, err
 		}
 		params = append(params, first.Text)
 		for p.peek().Kind == TokComma {
 			p.advance()
-			next, err := p.expect(TokIdent)
+			next, err := p.expectName("a function parameter")
 			if err != nil {
 				return nil, err
 			}
@@ -671,7 +686,7 @@ func (p *parser) parsePrimary() (Expr, error) {
 	for {
 		if p.peek().Kind == TokDot {
 			p.advance()
-			fieldTok, err := p.expect(TokIdent)
+			fieldTok, err := p.expectName("a member name")
 			if err != nil {
 				return nil, err
 			}
