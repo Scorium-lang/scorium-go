@@ -1,0 +1,29 @@
+package scorium
+
+import (
+	"encoding/json"
+	"testing"
+)
+
+func TestPortableASTUsesStableNumericAndHeaderShapes(t *testing.T) {
+	document, err := Parse("server \"primary\" {\n port = 8000 + 80\n}\n", ParseOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(PortableAST(document))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result map[string]any
+	if err := json.Unmarshal(encoded, &result); err != nil {
+		t.Fatal(err)
+	}
+	if result["language_version"] != "0.2.1" {
+		t.Fatalf("language version = %v", result["language_version"])
+	}
+	items := result["items"].([]any)
+	node := items[0].(map[string]any)
+	if node["kind"] != "node" || node["header"].(map[string]any)["kind"] != "quoted" {
+		t.Fatalf("node = %#v", node)
+	}
+}

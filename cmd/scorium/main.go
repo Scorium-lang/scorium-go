@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode/utf16"
 
 	scorium "github.com/Scorium-lang/scorium-go"
 )
@@ -35,7 +36,7 @@ func main() {
 func run(argv []string) int {
 	if len(argv) == 0 {
 		fmt.Println(usage())
-		return 1
+		return 2
 	}
 	command := argv[0]
 	rest := argv[1:]
@@ -62,17 +63,17 @@ func run(argv []string) int {
 			positionals = append(positionals, arg)
 		}
 	}
-	if len(positionals) == 0 {
-		fmt.Fprintf(os.Stderr, "error: %s requires a <file> argument\n", command)
-		return 1
+	if len(positionals) != 1 || (check && command != "fmt") || (jsonOut && command != "check" && command != "parse" && command != "eval") {
+		fmt.Fprintf(os.Stderr, "error: invalid usage for %s; expected exactly one <file> and only supported options\n", command)
+		return 2
 	}
 	path := positionals[0]
 
 	switch command {
 	case "check":
-		return runCheck(path)
+		return runCheck(path, jsonOut)
 	case "parse":
-		return runParse(path)
+		return runParse(path, jsonOut)
 	case "fmt":
 		return runFmt(path, check)
 	case "eval":
@@ -80,7 +81,7 @@ func run(argv []string) int {
 	default:
 		fmt.Fprintf(os.Stderr, "error: unknown command `%s`\n\n", command)
 		fmt.Fprintln(os.Stderr, usage())
-		return 1
+		return 2
 	}
 }
 
@@ -90,7 +91,9 @@ func usage() string {
 		"",
 		"Usage:",
 		"  scorium check <file>          parse + evaluate; report diagnostics",
+		"  scorium check <file> --json   report a stable machine-readable result",
 		"  scorium parse <file>          print the parsed syntax tree",
+		"  scorium parse <file> --json   print the portable syntax tree contract",
 		"  scorium fmt <file>            format a file in place",
 		"  scorium fmt --check <file>    exit non-zero if a file isn't formatted",
 		"  scorium eval <file>           print the evaluated configuration tree",
@@ -115,26 +118,141 @@ func reportError(err error, path string) {
 	fmt.Fprintf(os.Stderr, "error: %s: %v\n", path, err)
 }
 
-func runCheck(path string) int {
-	text, ok := readSource(path)
-	if !ok {
+type checkPosition struct {
+	Line      int `json:"line"`
+	Character int `json:"character"`
+}
+
+type checkRange struct {
+	Start checkPosition `json:"start"`
+	End   checkPosition `json:"end"`
+}
+
+type checkDiagnostic struct {
+	Code     string     `json:"code"`
+	Stage    string     `json:"stage"`
+	Severity string     `json:"severity"`
+	Message  string     `json:"message"`
+	Source   string     `json:"source"`
+	Range    checkRange `json:"range"`
+	Related  []any      `json:"related"`
+}
+
+func printCheckJSON(path string, ok bool, entries *int, diagnostics []checkDiagnostic) {
+	result := map[string]any{
+		"ok":               ok,
+		"language_version": scorium.SCORIUM_LANGUAGE_VERSION,
+		"source":           path,
+		"diagnostics":      diagnostics,
+	}
+	if entries != nil {
+		result["entries"] = *entries
+	}
+	encoded, _ := json.MarshalIndent(result, "", "  ")
+	fmt.Println(string(encoded))
+}
+
+func diagnosticStage(code string) string {
+	parts := strings.Split(code, "::")
+	if len(parts) >= 3 {
+		return parts[1]
+	}
+	return "cli"
+}
+
+func utf16Position(text string, byteOffset int) checkPosition {
+	byteOffset = clampInt(byteOffset, 0, len(text))
+	for byteOffset > 0 && !utf8Boundary(text, byteOffset) {
+		byteOffset--
+	}
+	prefix := strings.ReplaceAll(text[:byteOffset], "\r\n", "\n")
+	line := strings.Count(prefix, "\n")
+	lineStart := strings.LastIndex(prefix, "\n") + 1
+	character := len(utf16.Encode([]rune(prefix[lineStart:])))
+	return checkPosition{Line: line, Character: character}
+}
+
+func utf8Boundary(text string, offset int) bool {
+	return offset == len(text) || offset == 0 || text[offset]&0xc0 != 0x80
+}
+
+func clampInt(value, min, max int) int {
+	if value < min {
+		return min
+	}
+	if value > max {
+		return max
+	}
+	return value
+}
+
+func errorDiagnostic(err error, text, path string) checkDiagnostic {
+	if se, ok := err.(*scorium.ScoriumError); ok {
+		diagnosticText := text
+		diagnosticSource := path
+		if se.SourceText != "" {
+			diagnosticText = se.SourceText
+		}
+		if se.SourceName != "" {
+			diagnosticSource = se.SourceName
+		}
+		start, end := 0, 0
+		if se.HasSpan {
+			start, end = se.Span.Start, se.Span.End
+		}
+		return checkDiagnostic{
+			Code: se.Code, Stage: diagnosticStage(se.Code), Severity: "error", Message: se.Message, Source: diagnosticSource,
+			Range: checkRange{Start: utf16Position(diagnosticText, start), End: utf16Position(diagnosticText, end)}, Related: []any{},
+		}
+	}
+	return checkDiagnostic{
+		Code: "scorium::cli::runtime", Stage: "cli", Severity: "error", Message: err.Error(), Source: path,
+		Range: checkRange{Start: checkPosition{}, End: checkPosition{}}, Related: []any{},
+	}
+}
+
+func runCheck(path string, jsonOut bool) int {
+	data, readErr := os.ReadFile(path)
+	if readErr != nil {
+		if jsonOut {
+			printCheckJSON(path, false, nil, []checkDiagnostic{{
+				Code: "scorium::cli::io", Stage: "cli", Severity: "error", Message: readErr.Error(), Source: path,
+				Range: checkRange{Start: checkPosition{}, End: checkPosition{}}, Related: []any{},
+			}})
+		} else {
+			fmt.Fprintf(os.Stderr, "error: cannot read %s: %v\n", path, readErr)
+		}
 		return 1
 	}
+	text := string(data)
 	doc, err := scorium.Parse(text, scorium.ParseOptions{SourceName: path})
 	if err != nil {
-		reportError(err, path)
+		if jsonOut {
+			printCheckJSON(path, false, nil, []checkDiagnostic{errorDiagnostic(err, text, path)})
+		} else {
+			reportError(err, path)
+		}
 		return 1
 	}
 	entries, err := scorium.Evaluate(doc, scorium.EvalOptions{BaseDir: filepath.Dir(path)})
 	if err != nil {
-		reportError(err, path)
+		if jsonOut {
+			printCheckJSON(path, false, nil, []checkDiagnostic{errorDiagnostic(err, text, path)})
+		} else {
+			reportError(err, path)
+		}
 		return 1
+	}
+	if jsonOut {
+		count := len(entries)
+		printCheckJSON(path, true, &count, []checkDiagnostic{})
+		return 0
 	}
 	fmt.Printf("%s: ok (%d entries, generic runtime -- no schema or host functions attached)\n", path, len(entries))
 	return 0
 }
 
-func runParse(path string) int {
+func runParse(path string, jsonOut bool) int {
 	text, ok := readSource(path)
 	if !ok {
 		return 1
@@ -144,7 +262,11 @@ func runParse(path string) int {
 		reportError(err, path)
 		return 1
 	}
-	encoded, jsonErr := json.MarshalIndent(doc, "", "  ")
+	var output any = doc
+	if jsonOut {
+		output = scorium.PortableAST(doc)
+	}
+	encoded, jsonErr := json.MarshalIndent(output, "", "  ")
 	if jsonErr != nil {
 		fmt.Fprintf(os.Stderr, "error: cannot encode parse tree: %v\n", jsonErr)
 		return 1
