@@ -26,6 +26,8 @@ versions.
   its full application suite with expressions and contained includes.
 - No `script { }` execution -- deliberately frozen at Core scope; see
   `docs/ROADMAP.md` and `scorium-spec/spec/07-conformance-levels.md`.
+- `docs/API_STABILITY.md`, documenting the (not yet tagged) versioning and
+  deprecation policy ahead of the first release.
 
 ### Fixed
 

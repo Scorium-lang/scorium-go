@@ -182,6 +182,7 @@ shipped and when.
 - [Embedding](./docs/EMBEDDING.md) -- the Go API for hosts, start here.
 - [Diagnostics](./docs/DIAGNOSTICS.md) -- the diagnostic catalogue.
 - [Security model](./docs/SECURITY.md) -- evaluator and host responsibility.
+- [API stability](./docs/API_STABILITY.md) -- what's safe to depend on pre-1.0.
 - [Roadmap](./docs/ROADMAP.md) -- what exists and what is deferred, including the porting notes from `scorium-js`.
 
 A full prose language guide and grammar reference (matching
