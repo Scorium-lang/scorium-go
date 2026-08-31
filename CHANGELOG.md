@@ -17,6 +17,18 @@ versions.
   `scorium-rs`'s `scorium-schema` crate and a `scorium` CLI matching
   both other implementations' subcommands (`check`/`parse`/`fmt`/
   `fmt --check`/`eval`/`eval --json`).
-- Passes all 34 vendored `scorium-spec` `0.2.0` conformance fixtures.
+- Tooling contract v1 support: `check --json` diagnostics with UTF-16 ranges
+  and the portable `parse --json` syntax tree shared with Rust and JavaScript.
+- `LoadFile` and `LoadSource` high-level APIs for the common host workflow.
+- Passes all 55 applicable fixtures in the vendored 56-fixture
+  `scorium-spec` `0.2.1` corpus; the Lua-required case is capability-skipped.
+- AquaTTY now consumes the upstream module through a thin adapter and passes
+  its full application suite with expressions and contained includes.
 - No `script { }` execution -- deliberately frozen at Core scope; see
   `docs/ROADMAP.md` and `scorium-spec/spec/07-conformance-levels.md`.
+
+### Fixed
+
+- Reserved words are rejected consistently in every name position.
+- Schema headers, required-key ordering, and CLI usage exit status match the
+  Rust and JavaScript implementations.

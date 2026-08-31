@@ -52,9 +52,9 @@ go build ./...
 
 `gofmt -l .` must print nothing. The CI workflow enforces the same.
 
-`go test ./...` also runs all 34 vendored stable Scorium `0.2.0`
-conformance fixtures. Set `SCORIUM_SPEC_FIXTURES` to a specification
-checkout's `conformance/v0.2.0` directory to test that corpus instead.
+`go test ./...` also runs all 55 applicable fixtures from the vendored
+56-fixture stable Scorium `0.2.1` corpus. Set `SCORIUM_SPEC_FIXTURES` to a specification
+checkout's `conformance/v0.2.1` directory to test that corpus instead.
 
 ## Code quality expectations
 
@@ -78,7 +78,7 @@ checkout's `conformance/v0.2.0` directory to test that corpus instead.
 
 Unit tests live alongside the code they test (`eval_test.go`,
 `schema/schema_test.go`). The shared language corpus lives under
-`fixtures/v0.2.0/` and runs via `conformance/conformance_test.go`. When
+`fixtures/v0.2.1/` and runs via `conformance/conformance_test.go`. When
 you add a feature, add a test that fails without it.
 
 ## Commit messages and history

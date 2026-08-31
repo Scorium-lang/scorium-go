@@ -102,6 +102,13 @@ Sandbox limits and `include` behavior are configurable the same way --
 see [`examples/embedding/`](./examples/embedding/) for a complete
 parse-evaluate-validate-format walkthrough.
 
+For the common path, `LoadFile` reads, parses, evaluates, retains the source
+name, and resolves includes relative to the file:
+
+```go
+loaded, err := scorium.LoadFile("config.scor", scorium.EvalOptions{})
+```
+
 Validating an evaluated tree against a host-defined shape, with the same
 `scorium::schema::*` diagnostic codes as `scorium-rs`'s `scorium-schema`
 and `scorium-js`'s schema API:
@@ -126,7 +133,9 @@ if !result.IsValid() {
 
 ```bash
 go run ./cmd/scorium check config.scor         # parse + evaluate; report diagnostics
+go run ./cmd/scorium check config.scor --json  # stable diagnostic envelope
 go run ./cmd/scorium parse config.scor         # print the parsed syntax tree
+go run ./cmd/scorium parse config.scor --json  # portable cross-language syntax tree
 go run ./cmd/scorium fmt config.scor           # format in place
 go run ./cmd/scorium fmt --check config.scor   # exit non-zero + print a diff if unformatted
 go run ./cmd/scorium eval config.scor          # print the evaluated configuration tree
@@ -140,8 +149,9 @@ an embedding application supplies those itself.
 ## Current scope
 
 The entire non-Lua ("Core", `scorium-spec` §7) Scorium language is
-implemented for stable language version **`0.2.0`** and passes **34/34**
-of `scorium-spec`'s conformance fixtures: the declarative surface,
+implemented for stable language version **`0.2.1`** and passes all **55
+applicable fixtures** in `scorium-spec`'s 56-fixture corpus (the Lua-required
+case is capability-skipped): the declarative surface,
 variables and interpolation, full expressions (exact `Int`/`Float`
 semantics -- `Int` is Go's native `int64`, checked against overflow on
 every arithmetic operation), control flow, functions, member/method
@@ -154,10 +164,9 @@ locations, and a `.Format()` excerpt.
 -- no Lua VM is embedded. A document containing one still parses and
 formats correctly; evaluating it returns a clear
 `scorium::eval::script_error` rather than silently doing nothing.
-`scorium-go` is deliberately frozen at Core scope until there's real
-evidence Lua is worth the cost -- this implementation is itself the
-project's designated vehicle for gathering that evidence, run against a
-real consumer. If Lua is ever added, it should ship as an optional
+`scorium-go` remains deliberately at Core scope. AquaTTY now uses the module
+in a real configuration workflow and its complete suite passes without Lua,
+so adding a VM is not justified by the evidence. If Lua is ever added, it should ship as an optional
 capability, not a dependency this base module always carries.
 
 ## Status
