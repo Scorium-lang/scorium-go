@@ -204,3 +204,54 @@ func TestHugeCallDepthLimitDoesNotOverflowTheStack(t *testing.T) {
 		t.Fatalf("got %q, want scorium::eval::call_depth_exceeded", code)
 	}
 }
+
+func loopValues(t *testing.T, src string) []scorium.Value {
+	t.Helper()
+	entries, code := evalCode(t, src, scorium.EvalOptions{})
+	if code != "" {
+		t.Fatalf("%q: unexpected %s", src, code)
+	}
+	var values []scorium.Value
+	for _, e := range entries {
+		values = append(values, e.(*scorium.LeafEntry).Value)
+	}
+	return values
+}
+
+// Int loops used to run through a float64 counter: 9007199254740993 could
+// not be represented, so the loop never terminated, and the int64
+// conversion of a huge float differed between CPU architectures.
+func TestIntegerForLoopsUseExactInt64(t *testing.T) {
+	got := loopValues(t, "for i = 9007199254740993, 9007199254740993 do\n x = i\nend\n")
+	if len(got) != 1 || got[0].Kind != scorium.VInt || got[0].Int != 9007199254740993 {
+		t.Fatalf("2^53+1 loop = %+v", got)
+	}
+	got = loopValues(t, "for i = 9223372036854775806, 9223372036854775807 do\n x = i\nend\n")
+	if len(got) != 2 || got[1].Int != 9223372036854775807 {
+		t.Fatalf("loop to i64 max = %+v", got)
+	}
+	got = loopValues(t, "for i = -9223372036854775807 - 1, -9223372036854775807 - 1, -1 do\n x = i\nend\n")
+	if len(got) != 1 || got[0].Int != -9223372036854775808 {
+		t.Fatalf("loop at i64 min = %+v", got)
+	}
+	got = loopValues(t, "for i = 10, 1, -3 do\n x = i\nend\n")
+	if len(got) != 4 || got[3].Int != 1 {
+		t.Fatalf("descending loop = %+v", got)
+	}
+}
+
+func TestFloatForLoopVariable(t *testing.T) {
+	got := loopValues(t, "for i = 0, 1, 0.5 do\n x = i\nend\n")
+	if len(got) != 3 || got[0].Kind != scorium.VInt || got[1].Kind != scorium.VFloat || got[2].Kind != scorium.VInt {
+		t.Fatalf("0..1 step 0.5 = %+v", got)
+	}
+	got = loopValues(t, "for i = 100000000000000000000.0, 100000000000000000000.0, 100000000000000000000.0 do\n x = i\nend\n")
+	if len(got) != 1 || got[0].Kind != scorium.VFloat || got[0].Float != 1e20 {
+		t.Fatalf("1e20 loop = %+v", got)
+	}
+	for _, src := range []string{"for i = 1, 2, 0 do\nend\n", "for i = 1, 2, 0.0 do\nend\n"} {
+		if _, code := evalCode(t, src, scorium.EvalOptions{}); code != "scorium::eval::type_error" {
+			t.Fatalf("%q: got %q", src, code)
+		}
+	}
+}

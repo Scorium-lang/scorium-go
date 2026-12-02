@@ -56,6 +56,11 @@ versions.
 - `fmt` keeps the meaning of nested unary operators and chained
   comparisons: `- -1` formats as `-(-1)` (it was `--1`, a comment), `not
   not x` as `not (not x)`, and `(1 == 1) == true` keeps its parentheses.
+- `for` loops whose start, stop and step are all integers run in exact
+  64-bit integer arithmetic: `for i = 9007199254740993, 9007199254740993`
+  runs once instead of never terminating, and a step that would overflow
+  ends the loop. A whole float loop value outside the 64-bit range stays
+  a float, so results no longer depend on the CPU architecture.
 
 ## [0.1.0] - 2026-08-31
 

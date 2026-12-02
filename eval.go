@@ -479,53 +479,78 @@ func evalFor(it *ForStmt, ctx *evalCtx) (flow, error) {
 	if err != nil {
 		return flow{}, err
 	}
-	startN, err := requireNumber(startV)
-	if err != nil {
+	if _, err := requireNumber(startV); err != nil {
 		return flow{}, err
 	}
 	stopV, err := evalExpr(it.Stop, ctx)
 	if err != nil {
 		return flow{}, err
 	}
-	stopN, err := requireNumber(stopV)
-	if err != nil {
+	if _, err := requireNumber(stopV); err != nil {
 		return flow{}, err
 	}
-	stepN := 1.0
+	stepV := IntValue(1)
 	if it.Step != nil {
-		stepV, err := evalExpr(it.Step, ctx)
+		stepV, err = evalExpr(it.Step, ctx)
 		if err != nil {
 			return flow{}, err
 		}
-		stepN, err = requireNumber(stepV)
-		if err != nil {
+		if _, err := requireNumber(stepV); err != nil {
 			return flow{}, err
 		}
 	}
-	if stepN == 0 {
+	if (stepV.Kind == VInt && stepV.Int == 0) || (stepV.Kind == VFloat && stepV.Float == 0) {
 		return flow{}, newBareError("scorium::eval::type_error", "a `for` step of 0 is invalid")
 	}
-	for i := startN; (stepN > 0 && i <= stopN) || (stepN < 0 && i >= stopN); i += stepN {
+	body := func(loopVal Value) (flow, error) {
 		if err := checkLoopBudget(ctx); err != nil {
 			return flow{}, err
-		}
-		var loopVal Value
-		if i == math.Trunc(i) {
-			loopVal = IntValue(int64(i))
-		} else {
-			loopVal = FloatValue(i)
 		}
 		*ctx.locals = append(*ctx.locals, frame{it.VarName: &binding{value: loopVal, reassignable: false}})
 		f, err := evalItems(it.Body, ctx)
 		*ctx.locals = (*ctx.locals)[:len(*ctx.locals)-1]
-		if err != nil {
-			return flow{}, err
+		return f, err
+	}
+
+	// All-Int loops run in exact int64 arithmetic (scorium-spec §3): a
+	// float64 counter cannot represent every value past 2^53. A step that
+	// would overflow ends the loop after the current iteration.
+	if startV.Kind == VInt && stopV.Kind == VInt && stepV.Kind == VInt {
+		start, stop, step := startV.Int, stopV.Int, stepV.Int
+		for i := start; (step > 0 && i <= stop) || (step < 0 && i >= stop); {
+			f, err := body(IntValue(i))
+			if err != nil || f.kind == flowReturn {
+				return f, err
+			}
+			next, ok := checkedAddInt64(i, step)
+			if !ok {
+				break
+			}
+			i = next
 		}
-		if f.kind == flowReturn {
-			return f, nil
+		return normalFlow, nil
+	}
+
+	startN, _ := numberOf(startV)
+	stopN, _ := numberOf(stopV)
+	stepN, _ := numberOf(stepV)
+	for i := startN; (stepN > 0 && i <= stopN) || (stepN < 0 && i >= stopN); i += stepN {
+		f, err := body(loopNumber(i))
+		if err != nil || f.kind == flowReturn {
+			return f, err
 		}
 	}
 	return normalFlow, nil
+}
+
+// loopNumber is a float loop's variable: Int when the value is whole and
+// fits in int64, Float otherwise. The range check keeps the conversion
+// defined (int64 of an out-of-range float differs between CPUs).
+func loopNumber(f float64) Value {
+	if f == math.Trunc(f) && f >= i64MinAsF64 && f < i64MaxPlusOneAsF64 {
+		return IntValue(int64(f))
+	}
+	return FloatValue(f)
 }
 
 // execCallStmt handles a standalone call statement (always a CallExpr --
