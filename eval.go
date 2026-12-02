@@ -97,7 +97,8 @@ var defaultSandbox = SandboxOptions{
 // (matches scorium-rust: it checks its own functions map before falling
 // back to the host registry). An error returned here is wrapped as
 // scorium::eval::type_error, matching scorium-rust's
-// Result<Value, String> host-function contract.
+// Result<Value, String> host-function contract. Returning the zero Value
+// (Go's absent value) is a type_error too; return NilValue() for nil.
 type HostFunction func(args []Value) (Value, error)
 
 // EvalOptions configures Evaluate. IncludePolicy and Sandbox are
@@ -636,7 +637,7 @@ func execCallStmt(expr Expr, span Span, ctx *evalCtx) error {
 						}
 						args[i] = v
 					}
-					result, err := callHost(ctx, hostFn, args)
+					result, err := callHost(ctx, ident.Name, hostFn, args)
 					if err != nil {
 						return err
 					}
@@ -1052,7 +1053,7 @@ func evalCall(callee Expr, argExprs []Expr, ctx *evalCtx) (Value, error) {
 			if err != nil {
 				return Value{}, err
 			}
-			return callHost(ctx, hostFn, argValues)
+			return callHost(ctx, ident.Name, hostFn, argValues)
 		}
 		return Value{}, newBareError("scorium::eval::unknown_function", "unknown function `"+ident.Name+"`")
 	}
@@ -1094,13 +1095,19 @@ func evalCall(callee Expr, argExprs []Expr, ctx *evalCtx) (Value, error) {
 
 // callHost runs a host function as one evaluation step and applies the
 // size limits to its result. A host error is a type_error.
-func callHost(ctx *evalCtx, hostFn HostFunction, args []Value) (Value, error) {
+func callHost(ctx *evalCtx, name string, hostFn HostFunction, args []Value) (Value, error) {
 	if err := countStep(ctx); err != nil {
 		return Value{}, err
 	}
 	result, err := hostFn(args)
 	if err != nil {
 		return Value{}, newBareError("scorium::eval::type_error", err.Error())
+	}
+	if !result.IsValid() {
+		// Go's absent value (the zero Value) is the host's null: a type
+		// error, not Nil and not Int 0 (scorium-spec §6).
+		return Value{}, newBareError("scorium::eval::type_error",
+			"host function `"+name+"` returned no Scorium value; return scorium.NilValue() for nil")
 	}
 	if err := checkHostValue(ctx, result); err != nil {
 		return Value{}, err

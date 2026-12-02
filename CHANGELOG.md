@@ -93,6 +93,10 @@ versions.
 - `fmt` writes whole floats and durations with their shortest round-trip
   digits (`100000000000000000000000.0`, not `99999999999999991611392.0`),
   and `parse --json` no longer uses exponent notation for floats.
+- A host function that returns the zero `Value` (Go's absent value) is a
+  `scorium::eval::type_error` instead of silently reading as `Int 0`.
+  `ValueKind` constants now start at 1 so the zero `Value` is invalid;
+  `Value.IsValid` reports it. Return `NilValue()` for nil.
 
 ## [0.1.0] - 2026-08-31
 

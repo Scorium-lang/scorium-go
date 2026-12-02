@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"testing"
 
 	scorium "github.com/Scorium-lang/scorium-go"
@@ -83,14 +84,16 @@ type fixture struct {
 	ExpectValid  *bool                 `json:"expect_valid"`
 	ExpectErrors []expectedSchemaError `json:"expect_errors"`
 	Options      *struct {
-		MaxLoopIterations    *int  `json:"max_loop_iterations"`
-		MaxFunctionCallDepth *int  `json:"max_function_call_depth"`
-		IncludesEnabled      *bool `json:"includes_enabled"`
-		AllowParentTraversal *bool `json:"allow_parent_traversal"`
-		MaxNestingDepth      *int  `json:"max_nesting_depth"`
-		MaxEvalSteps         *int  `json:"max_eval_steps"`
-		MaxStringBytes       *int  `json:"max_string_bytes"`
-		MaxListItems         *int  `json:"max_list_items"`
+		MaxLoopIterations    *int                       `json:"max_loop_iterations"`
+		MaxFunctionCallDepth *int                       `json:"max_function_call_depth"`
+		IncludesEnabled      *bool                      `json:"includes_enabled"`
+		AllowParentTraversal *bool                      `json:"allow_parent_traversal"`
+		MaxNestingDepth      *int                       `json:"max_nesting_depth"`
+		MaxEvalSteps         *int                       `json:"max_eval_steps"`
+		MaxStringBytes       *int                       `json:"max_string_bytes"`
+		MaxListItems         *int                       `json:"max_list_items"`
+		HostValues           map[string]json.RawMessage `json:"host_values"`
+		HostFunctions        []string                   `json:"host_functions"`
 	} `json:"options"`
 	Input  *string `json:"input"`
 	Output *string `json:"output"`
@@ -203,6 +206,21 @@ func runFixture(t *testing.T, path string) {
 		}
 	}
 
+	if fx.Options != nil {
+		options.HostValues = map[string]scorium.Value{}
+		for name, raw := range fx.Options.HostValues {
+			options.HostValues[name] = taggedToValue(t, raw)
+		}
+		options.HostFunctions = map[string]scorium.HostFunction{}
+		for _, name := range fx.Options.HostFunctions {
+			fn, ok := fixtureHostFunctions[name]
+			if !ok {
+				t.Skipf("fixture host function %q is not in the harness catalog", name)
+			}
+			options.HostFunctions[name] = fn
+		}
+	}
+
 	entries, err := scorium.Evaluate(doc, options)
 	if err != nil {
 		checkError(t, fx, err)
@@ -216,6 +234,77 @@ func runFixture(t *testing.T, path string) {
 	}
 	got := entriesToJSON(entries)
 	assertJSONEqual(t, fx.Expect, got)
+}
+
+// fixtureHostFunctions is the conformance README's fixed catalog of
+// fixture-only host functions. `capture` is only asserted by script
+// fixtures, which need Lua, so its recording is not implemented here.
+var fixtureHostFunctions = map[string]scorium.HostFunction{
+	"capture": func([]scorium.Value) (scorium.Value, error) { return scorium.NilValue(), nil },
+	// Go's null for a Value is its zero value.
+	"returns_null": func([]scorium.Value) (scorium.Value, error) { return scorium.Value{}, nil },
+}
+
+// taggedToValue decodes the conformance tagged-value encoding.
+func taggedToValue(t *testing.T, raw json.RawMessage) scorium.Value {
+	t.Helper()
+	var tagged struct {
+		Type  string          `json:"type"`
+		Value json.RawMessage `json:"value"`
+	}
+	if err := json.Unmarshal(raw, &tagged); err != nil {
+		t.Fatalf("decode tagged value: %v", err)
+	}
+	str := func() string {
+		var s string
+		if err := json.Unmarshal(tagged.Value, &s); err != nil {
+			t.Fatalf("decode %s payload: %v", tagged.Type, err)
+		}
+		return s
+	}
+	switch tagged.Type {
+	case "int":
+		n, err := strconv.ParseInt(str(), 10, 64)
+		if err != nil {
+			t.Fatalf("decode int: %v", err)
+		}
+		return scorium.IntValue(n)
+	case "float":
+		f, err := strconv.ParseFloat(strings.NewReplacer("-inf", "-Inf", "inf", "Inf", "nan", "NaN").Replace(str()), 64)
+		if err != nil {
+			t.Fatalf("decode float: %v", err)
+		}
+		return scorium.FloatValue(f)
+	case "bool":
+		var b bool
+		if err := json.Unmarshal(tagged.Value, &b); err != nil {
+			t.Fatalf("decode bool: %v", err)
+		}
+		return scorium.BoolValue(b)
+	case "nil":
+		return scorium.NilValue()
+	case "string":
+		return scorium.StringValue(str())
+	case "list":
+		var items []json.RawMessage
+		if err := json.Unmarshal(tagged.Value, &items); err != nil {
+			t.Fatalf("decode list: %v", err)
+		}
+		values := make([]scorium.Value, len(items))
+		for i, item := range items {
+			values[i] = taggedToValue(t, item)
+		}
+		return scorium.ListValue(values)
+	}
+	doc, err := scorium.Parse("v = "+str()+"\n", scorium.ParseOptions{})
+	if err != nil {
+		t.Fatalf("decode %s %q: %v", tagged.Type, str(), err)
+	}
+	entries, err := scorium.Evaluate(doc, scorium.EvalOptions{})
+	if err != nil {
+		t.Fatalf("decode %s %q: %v", tagged.Type, str(), err)
+	}
+	return entries[0].(*scorium.LeafEntry).Value
 }
 
 func skipForCapabilities(fx fixture, capabilities map[string]bool) bool {

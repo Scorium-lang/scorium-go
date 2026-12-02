@@ -17,8 +17,11 @@ import (
 // silently in Go rather than growing arbitrarily like a bigint would.
 type ValueKind uint8
 
+// The kinds start at 1, so the zero Value (Kind 0) is not a valid
+// Scorium value: it is Go's absent value, and a host function returning
+// it is a type_error (scorium-spec §6), never a silent Int 0.
 const (
-	VInt ValueKind = iota
+	VInt ValueKind = iota + 1
 	VFloat
 	VBool
 	VNil
@@ -55,6 +58,23 @@ func DurationValue(amount float64, unit string) Value {
 	return Value{Kind: VDuration, DurationAmount: amount, DurationUnit: unit}
 }
 func ListValue(items []Value) Value { return Value{Kind: VList, List: items} }
+
+// IsValid reports whether v is a real Scorium value, recursively: the
+// zero Value, or a list holding one, is not.
+func (v Value) IsValid() bool {
+	switch v.Kind {
+	case VInt, VFloat, VBool, VNil, VString, VColor, VDuration:
+		return true
+	case VList:
+		for _, item := range v.List {
+			if !item.IsValid() {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
 
 // TypeName is the human-readable type name used in diagnostic messages
 // ("expected an integer, found string"), matching scorium-rust's

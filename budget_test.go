@@ -100,7 +100,8 @@ func TestListSizeLimit(t *testing.T) {
 		t.Errorf("nested lists count separately: got %q", got)
 	}
 	long := func([]scorium.Value) (scorium.Value, error) {
-		return scorium.ListValue([]scorium.Value{scorium.ListValue(make([]scorium.Value, 4))}), nil
+		one := scorium.IntValue(1)
+		return scorium.ListValue([]scorium.Value{scorium.ListValue([]scorium.Value{one, one, one, one})}), nil
 	}
 	if got := evalWithSandbox(t, "x = long()\n", scorium.SandboxOptions{MaxListItems: 3}, map[string]scorium.HostFunction{"long": long}); got != "scorium::eval::list_size_exceeded" {
 		t.Errorf("nested host list: got %q", got)

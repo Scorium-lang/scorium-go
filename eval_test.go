@@ -302,3 +302,24 @@ func TestParametersAndLoopVariablesAreNotReassigned(t *testing.T) {
 	assertEntries(t, "fn svc(port) {\n    service {\n        port = port\n    }\n}\nsvc(8080)\n", "service{port=8080}")
 	assertEntries(t, "for i = 1, 2 do\n    i = i * 10\nend\n", "i=10 i=20")
 }
+
+// Go's absent Value (the zero Value) used to read as Int 0.
+func TestHostFunctionReturningNoValueIsATypeError(t *testing.T) {
+	hosts := map[string]scorium.HostFunction{
+		"none":     func([]scorium.Value) (scorium.Value, error) { return scorium.Value{}, nil },
+		"nested":   func([]scorium.Value) (scorium.Value, error) { return scorium.ListValue([]scorium.Value{{}}), nil },
+		"explicit": func([]scorium.Value) (scorium.Value, error) { return scorium.NilValue(), nil },
+	}
+	for _, src := range []string{"x = none()\n", "none()\n", "x = nested()\n"} {
+		if _, code := evalCode(t, src, scorium.EvalOptions{HostFunctions: hosts}); code != "scorium::eval::type_error" {
+			t.Errorf("%q: got %q, want scorium::eval::type_error", src, code)
+		}
+	}
+	entries, code := evalCode(t, "x = explicit()\n", scorium.EvalOptions{HostFunctions: hosts})
+	if code != "" || leafValue(t, entries, "x").Kind != scorium.VNil {
+		t.Errorf("NilValue() result: code %q", code)
+	}
+	if (scorium.Value{}).IsValid() || !scorium.IntValue(0).IsValid() {
+		t.Error("IsValid")
+	}
+}
