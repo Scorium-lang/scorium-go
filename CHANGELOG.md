@@ -97,6 +97,8 @@ versions.
   `scorium::eval::type_error` instead of silently reading as `Int 0`.
   `ValueKind` constants now start at 1 so the zero `Value` is invalid;
   `Value.IsValid` reports it. Return `NilValue()` for nil.
+- A dotted bare string with more than two parts (`a.b.c`) evaluates to
+  the string `"a.b.c"` instead of failing with "string has no field".
 
 ## [0.1.0] - 2026-08-31
 

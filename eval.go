@@ -1016,8 +1016,8 @@ func evalExprInner(expr Expr, ctx *evalCtx) (Value, error) {
 // binding, bare field access still isn't supported -- only a call
 // (.field(...)) is; see evalCall's member-callee branch.
 func evalMember(base Expr, field string, ctx *evalCtx) (Value, error) {
-	if ident, ok := base.(IdentExpr); ok && !isBound(ctx, ident.Name) {
-		return checkString(ctx, ident.Name+"."+field)
+	if dotted, ok := unboundDottedName(base, ctx); ok {
+		return checkString(ctx, dotted+"."+field)
 	}
 	baseVal, err := evalExpr(base, ctx)
 	if err != nil {
@@ -1025,6 +1025,20 @@ func evalMember(base Expr, field string, ctx *evalCtx) (Value, error) {
 	}
 	return Value{}, newBareError("scorium::eval::type_error",
 		fmt.Sprintf("%s has no field `%s` (only method calls like `.%s(...)` are supported)", baseVal.TypeName(), field, field))
+}
+
+// unboundDottedName returns the source text of a member chain such as
+// `a.b` whose root identifier is not bound, so `a.b.c` falls back to the
+// string "a.b.c" as a whole, like `cert.pem` does.
+func unboundDottedName(expr Expr, ctx *evalCtx) (string, bool) {
+	switch e := expr.(type) {
+	case IdentExpr:
+		return e.Name, !isBound(ctx, e.Name)
+	case MemberExpr:
+		base, ok := unboundDottedName(e.Base, ctx)
+		return base + "." + e.Field, ok
+	}
+	return "", false
 }
 
 func evalCall(callee Expr, argExprs []Expr, ctx *evalCtx) (Value, error) {
