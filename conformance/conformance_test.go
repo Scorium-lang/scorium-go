@@ -10,7 +10,9 @@ package conformance
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -117,11 +119,16 @@ func TestConformance(t *testing.T) {
 		t.Skipf("fixtures not found at %s (set SCORIUM_SPEC_FIXTURES): %v", root, err)
 	}
 
-	categories := []string{"values", "evaluation", "diagnostics", "sandbox", "formatter", "schema"}
+	// script/ exists from the next corpus on; a corpus without a category
+	// directory simply has no fixtures in it.
+	categories := []string{"values", "evaluation", "diagnostics", "sandbox", "formatter", "schema", "script"}
 	total := 0
 	for _, category := range categories {
 		dir := filepath.Join(root, category)
 		entries, err := os.ReadDir(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
 		if err != nil {
 			t.Fatalf("read %s: %v", dir, err)
 		}
