@@ -24,7 +24,9 @@ versions.
   control-flow bodies) no longer crashes the process with a fatal stack
   overflow. Parsing stops at 256 combined levels with the new
   `scorium::parse::nesting_too_deep` diagnostic
-  (`ParseOptions.MaxNestingDepth` changes the limit).
+  (`ParseOptions.MaxNestingDepth` changes the limit). The operands of a
+  binary operator count as a level, so `1 + 2 + 3` is two levels and a
+  very long operator chain is bounded too.
 - A host that raises `MaxFunctionCallDepth` far past what the Go stack can
   hold now gets `scorium::eval::call_depth_exceeded` from deep recursion
   instead of a fatal stack overflow.

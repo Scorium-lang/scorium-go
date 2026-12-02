@@ -40,7 +40,7 @@ if errors.As(err, &se) && se.Code == "scorium::eval::division_by_zero" {
 | `scorium::parse::at_in_expression` | `@name` appears in an expression; use `name`. |
 | `scorium::parse::dollar_in_expression` | `$name` appears as an expression operand; use `name`. |
 | `scorium::parse::unexpected_eof` | Input ended before a construct was complete. |
-| `scorium::parse::nesting_too_deep` | Parentheses, lists, calls, bodies and unary chains nest deeper than `ParseOptions.MaxNestingDepth` (default 256). |
+| `scorium::parse::nesting_too_deep` | Parentheses, lists, calls, bodies, unary operands and binary operands nest deeper than `ParseOptions.MaxNestingDepth` (default 256). |
 
 ## Evaluator (`scorium::eval`)
 

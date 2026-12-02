@@ -69,3 +69,36 @@ func TestManyNewlinesInsideBrackets(t *testing.T) {
 		t.Fatalf("got %s", code)
 	}
 }
+
+// The operands of a binary operator open one level (spec §6), so long
+// operator chains are bounded too: a million-term sum would otherwise
+// reach the evaluator and formatter as a million-deep tree.
+func TestBinaryOperandsCountTowardNesting(t *testing.T) {
+	if code := parseCode(t, "x = 1 + 2 + 3\n", scorium.ParseOptions{MaxNestingDepth: 2}); code != "" {
+		t.Fatalf("1 + 2 + 3 is two levels, got %s", code)
+	}
+	if code := parseCode(t, "x = 1 + 2 + 3\n", scorium.ParseOptions{MaxNestingDepth: 1}); code != "scorium::parse::nesting_too_deep" {
+		t.Fatalf("1 + 2 + 3 with a limit of 1: got %q", code)
+	}
+	if code := parseCode(t, "x = (1 + 2) * 3\n", scorium.ParseOptions{MaxNestingDepth: 2}); code != "scorium::parse::nesting_too_deep" {
+		t.Fatalf("(1 + 2) * 3 is three levels, got %q", code)
+	}
+	if code := parseCode(t, "x = 1 * 2 + 3 * 4\n", scorium.ParseOptions{MaxNestingDepth: 2}); code != "" {
+		t.Fatalf("1 * 2 + 3 * 4 is two levels, got %s", code)
+	}
+	if code := parseCode(t, "n {\n    x = 1 + 2\n}\n", scorium.ParseOptions{MaxNestingDepth: 1}); code != "scorium::parse::nesting_too_deep" {
+		t.Fatalf("a binary inside a node body is two levels, got %q", code)
+	}
+	chain := "x = 1" + strings.Repeat(" + 1", 1_000_000) + "\n"
+	if code := parseCode(t, chain, scorium.ParseOptions{}); code != "scorium::parse::nesting_too_deep" {
+		t.Fatalf("million-term sum: got %q", code)
+	}
+	limit := scorium.DefaultMaxNestingDepth
+	atLimit := "x = 1" + strings.Repeat(" + 1", limit) + "\n"
+	if code := parseCode(t, atLimit, scorium.ParseOptions{}); code != "" {
+		t.Fatalf("%d-operator sum: got %s", limit, code)
+	}
+	if code := parseCode(t, atLimit+"y = [x"+strings.Repeat(" - 1", limit)+"]\n", scorium.ParseOptions{}); code != "scorium::parse::nesting_too_deep" {
+		t.Fatalf("a %d-operator chain inside a list: got %q", limit, code)
+	}
+}

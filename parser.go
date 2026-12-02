@@ -52,6 +52,10 @@ type parser struct {
 	// exprDepth > 0 while parsing an expression: comments there are
 	// skipped (and dropped by the formatter, scorium-spec §4).
 	exprDepth int
+	// h is the height of the expression just parsed: how many nesting
+	// levels it opens below its own position (spec §6). Set by every
+	// expression parsing function before it returns.
+	h int
 }
 
 func newParser(tokens []Token, source *SourceFile) *parser {
@@ -559,29 +563,11 @@ func (p *parser) parseCallArgs(callee Expr) (Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := p.enter(open); err != nil {
+	args, height, err := p.parseExprList(open, TokRParen)
+	if err != nil {
 		return nil, err
 	}
-	defer p.leave()
-	var args []Expr
-	if p.peek().Kind != TokRParen {
-		a, err := p.parseExpr()
-		if err != nil {
-			return nil, err
-		}
-		args = append(args, a)
-		for p.peek().Kind == TokComma {
-			p.advance()
-			a, err := p.parseExpr()
-			if err != nil {
-				return nil, err
-			}
-			args = append(args, a)
-		}
-	}
-	if _, err := p.expect(TokRParen); err != nil {
-		return nil, err
-	}
+	p.h = height
 	return CallExpr{Callee: callee, Args: args}, nil
 }
 
@@ -621,79 +607,33 @@ func (p *parser) parseExpr() (Expr, error) {
 	return p.parseOr()
 }
 
-func (p *parser) parseOr() (Expr, error) {
-	left, err := p.parseAnd()
-	if err != nil {
-		return nil, err
-	}
-	for p.peek().Kind == TokOr {
-		opTok := p.advance()
-		if err := p.rejectDollarBare(left, opTok); err != nil {
-			return nil, err
-		}
-		right, err := p.parseAnd()
-		if err != nil {
-			return nil, err
-		}
-		if err := p.rejectDollarBare(right, opTok); err != nil {
-			return nil, err
-		}
-		left = BinaryExpr{Op: BinOr, Left: left, Right: right}
-	}
-	return left, nil
-}
+var orOps = map[TokenKind]BinOp{TokOr: BinOr}
+var andOps = map[TokenKind]BinOp{TokAnd: BinAnd}
 
-func (p *parser) parseAnd() (Expr, error) {
-	left, err := p.parseCmp()
-	if err != nil {
-		return nil, err
-	}
-	for p.peek().Kind == TokAnd {
-		opTok := p.advance()
-		if err := p.rejectDollarBare(left, opTok); err != nil {
-			return nil, err
-		}
-		right, err := p.parseCmp()
-		if err != nil {
-			return nil, err
-		}
-		if err := p.rejectDollarBare(right, opTok); err != nil {
-			return nil, err
-		}
-		left = BinaryExpr{Op: BinAnd, Left: left, Right: right}
-	}
-	return left, nil
-}
+func (p *parser) parseOr() (Expr, error) { return p.parseBinary(p.parseAnd, orOps, false) }
 
-func (p *parser) parseCmp() (Expr, error) {
-	left, err := p.parseAdd()
-	if err != nil {
-		return nil, err
-	}
-	if op, ok := cmpOps[p.peek().Kind]; ok {
-		opTok := p.advance()
-		if err := p.rejectDollarBare(left, opTok); err != nil {
-			return nil, err
-		}
-		right, err := p.parseAdd()
-		if err != nil {
-			return nil, err
-		}
-		if err := p.rejectDollarBare(right, opTok); err != nil {
-			return nil, err
-		}
-		left = BinaryExpr{Op: op, Left: left, Right: right}
-	}
-	return left, nil
-}
+func (p *parser) parseAnd() (Expr, error) { return p.parseBinary(p.parseCmp, andOps, false) }
 
-func (p *parser) parseAdd() (Expr, error) {
-	left, err := p.parseMul()
+// parseCmp allows one comparison: comparisons are non-associative, so
+// `1 < 2 < 3` stops here and fails on the second `<`.
+func (p *parser) parseCmp() (Expr, error) { return p.parseBinary(p.parseAdd, cmpOps, true) }
+
+func (p *parser) parseAdd() (Expr, error) { return p.parseBinary(p.parseMul, addOps, false) }
+
+func (p *parser) parseMul() (Expr, error) { return p.parseBinary(p.parseUnary, mulOps, false) }
+
+// parseBinary parses a left-associative chain of one precedence level.
+// The operands of a binary operator open one nesting level (spec §6), so
+// `1 + 2 + 3` is two levels: the chain is built in a loop, and its height
+// is checked against the limit as it grows.
+func (p *parser) parseBinary(operand func() (Expr, error), ops map[TokenKind]BinOp, single bool) (Expr, error) {
+	left, err := operand()
 	if err != nil {
 		return nil, err
 	}
+	height := p.h
 	for {
-		op, ok := addOps[p.peek().Kind]
+		op, ok := ops[p.peek().Kind]
 		if !ok {
 			break
 		}
@@ -701,76 +641,61 @@ func (p *parser) parseAdd() (Expr, error) {
 		if err := p.rejectDollarBare(left, opTok); err != nil {
 			return nil, err
 		}
-		right, err := p.parseMul()
+		right, err := operand()
 		if err != nil {
 			return nil, err
 		}
 		if err := p.rejectDollarBare(right, opTok); err != nil {
 			return nil, err
 		}
+		height = 1 + max(height, p.h)
+		if err := p.checkHeight(height, opTok); err != nil {
+			return nil, err
+		}
 		left = BinaryExpr{Op: op, Left: left, Right: right}
+		if single {
+			break
+		}
 	}
+	p.h = height
 	return left, nil
 }
 
-func (p *parser) parseMul() (Expr, error) {
-	left, err := p.parseUnary()
-	if err != nil {
-		return nil, err
+// checkHeight fails when an expression of the given height (nesting
+// levels it opens) sitting at the current depth passes the limit. The
+// current depth is a lower bound inside an unfinished expression; the
+// enclosing expression checks again with its full height.
+func (p *parser) checkHeight(height int, tok Token) error {
+	if p.depth+height > p.maxDepth {
+		return p.fail("scorium::parse::nesting_too_deep",
+			"nesting is deeper than the limit of "+strconv.Itoa(p.maxDepth)+" levels", tok)
 	}
-	for {
-		op, ok := mulOps[p.peek().Kind]
-		if !ok {
-			break
-		}
-		opTok := p.advance()
-		if err := p.rejectDollarBare(left, opTok); err != nil {
-			return nil, err
-		}
-		right, err := p.parseUnary()
-		if err != nil {
-			return nil, err
-		}
-		if err := p.rejectDollarBare(right, opTok); err != nil {
-			return nil, err
-		}
-		left = BinaryExpr{Op: op, Left: left, Right: right}
-	}
-	return left, nil
+	return nil
 }
 
 func (p *parser) parseUnary() (Expr, error) {
-	if p.peek().Kind == TokMinus {
-		opTok := p.advance()
-		if err := p.enter(opTok); err != nil {
-			return nil, err
-		}
-		defer p.leave()
-		operand, err := p.parseUnary()
-		if err != nil {
-			return nil, err
-		}
-		if err := p.rejectDollarBare(operand, opTok); err != nil {
-			return nil, err
-		}
-		return UnaryExpr{Op: UnNeg, Operand: operand}, nil
+	kind := p.peek().Kind
+	if kind != TokMinus && kind != TokNot {
+		return p.parsePrimary()
 	}
-	if p.peek().Kind == TokNot {
-		opTok := p.advance()
-		if err := p.enter(opTok); err != nil {
-			return nil, err
-		}
-		defer p.leave()
-		operand, err := p.parseUnary()
-		if err != nil {
-			return nil, err
-		}
-		if err := p.rejectDollarBare(operand, opTok); err != nil {
-			return nil, err
-		}
-		return UnaryExpr{Op: UnNot, Operand: operand}, nil
+	opTok := p.advance()
+	if err := p.enter(opTok); err != nil {
+		return nil, err
 	}
-	return p.parsePrimary()
+	operand, err := p.parseUnary()
+	p.leave()
+	if err != nil {
+		return nil, err
+	}
+	if err := p.rejectDollarBare(operand, opTok); err != nil {
+		return nil, err
+	}
+	p.h++ // the operand of a unary operator is one level deeper
+	op := UnNeg
+	if kind == TokNot {
+		op = UnNot
+	}
+	return UnaryExpr{Op: op, Operand: operand}, nil
 }
 
 // parsePrimary is: primary { call_suffix | member_suffix } -- a postfix
@@ -780,6 +705,8 @@ func (p *parser) parsePrimary() (Expr, error) {
 	if err != nil {
 		return nil, err
 	}
+	height := p.h
+	defer func() { p.h = height }()
 	for {
 		if p.peek().Kind == TokDot {
 			p.advance()
@@ -795,6 +722,7 @@ func (p *parser) parsePrimary() (Expr, error) {
 			if err != nil {
 				return nil, err
 			}
+			height = max(height, p.h)
 			continue
 		}
 		break
@@ -804,6 +732,7 @@ func (p *parser) parsePrimary() (Expr, error) {
 
 func (p *parser) parseAtom() (Expr, error) {
 	tok := p.peek()
+	p.h = 0
 	switch tok.Kind {
 	case TokInt:
 		p.advance()
@@ -839,11 +768,12 @@ func (p *parser) parseAtom() (Expr, error) {
 		if err := p.enter(tok); err != nil {
 			return nil, err
 		}
-		defer p.leave()
 		inner, err := p.parseExpr()
+		p.leave()
 		if err != nil {
 			return nil, err
 		}
+		p.h++ // a parenthesized expression is one level deeper
 		if _, err := p.expect(TokRParen); err != nil {
 			return nil, err
 		}
@@ -865,28 +795,40 @@ func (p *parser) parseList() (Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := p.enter(open); err != nil {
+	items, height, err := p.parseExprList(open, TokRBracket)
+	if err != nil {
 		return nil, err
+	}
+	p.h = height
+	return ListExpr{Items: items}, nil
+}
+
+// parseExprList parses comma-separated expressions up to and including
+// the closing token, one nesting level below open. It returns the items
+// and the height of the whole bracketed group.
+func (p *parser) parseExprList(open Token, closing TokenKind) ([]Expr, int, error) {
+	if err := p.enter(open); err != nil {
+		return nil, 0, err
 	}
 	defer p.leave()
 	var items []Expr
-	if p.peek().Kind != TokRBracket {
-		item, err := p.parseExpr()
-		if err != nil {
-			return nil, err
-		}
-		items = append(items, item)
-		for p.peek().Kind == TokComma {
-			p.advance()
+	inner := 0
+	if p.peek().Kind != closing {
+		for {
 			item, err := p.parseExpr()
 			if err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			items = append(items, item)
+			inner = max(inner, p.h)
+			if p.peek().Kind != TokComma {
+				break
+			}
+			p.advance()
 		}
 	}
-	if _, err := p.expect(TokRBracket); err != nil {
-		return nil, err
+	if _, err := p.expect(closing); err != nil {
+		return nil, 0, err
 	}
-	return ListExpr{Items: items}, nil
+	return items, 1 + inner, nil
 }

@@ -87,6 +87,7 @@ type fixture struct {
 		MaxFunctionCallDepth *int  `json:"max_function_call_depth"`
 		IncludesEnabled      *bool `json:"includes_enabled"`
 		AllowParentTraversal *bool `json:"allow_parent_traversal"`
+		MaxNestingDepth      *int  `json:"max_nesting_depth"`
 	} `json:"options"`
 	Input  *string `json:"input"`
 	Output *string `json:"output"`
@@ -158,7 +159,11 @@ func runFixture(t *testing.T, path string) {
 	source, sourceName, cleanup := loadFixtureSource(t, fx)
 	defer cleanup()
 
-	doc, err := scorium.Parse(source, scorium.ParseOptions{SourceName: sourceName})
+	parseOptions := scorium.ParseOptions{SourceName: sourceName}
+	if fx.Options != nil && fx.Options.MaxNestingDepth != nil {
+		parseOptions.MaxNestingDepth = *fx.Options.MaxNestingDepth
+	}
+	doc, err := scorium.Parse(source, parseOptions)
 	if err != nil {
 		checkError(t, fx, err)
 		return
