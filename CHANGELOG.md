@@ -9,6 +9,12 @@ versions.
 
 ## [Unreleased]
 
+### Fixed
+
+- `include` works again when the base directory is relative (`scorium eval
+  main.scor`, `LoadFile("main.scor")`): the base is made absolute before
+  the containment check instead of denying every include.
+
 ## [0.1.0] - 2026-08-31
 
 ### Added

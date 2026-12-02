@@ -546,6 +546,12 @@ func checkIncludePath(pathStr string, ctx *evalCtx) (string, error) {
 	if !ctx.includePolicy.AllowParentTraversal && (filepath.IsAbs(pathStr) || hasParentTraversalComponent(pathStr)) {
 		return "", newBareError("scorium::eval::include_path_denied", "include path `"+pathStr+"` is not allowed by the host's path policy")
 	}
+	// A relative base dir ("" or "." from filepath.Dir("main.scor")) would
+	// canonicalize to a relative path that never prefixes the canonical
+	// target, denying every include. Make it absolute first.
+	if abs, err := filepath.Abs(ctx.baseDir); err == nil {
+		ctx.baseDir = abs
+	}
 	resolved := resolvePath(ctx.baseDir, pathStr)
 	if !ctx.includePolicy.AllowParentTraversal {
 		canonicalBase, baseErr := filepath.EvalSymlinks(ctx.baseDir)
