@@ -44,6 +44,10 @@ versions.
   operators stay `scorium::lex::squeezed_operator`.
 - An unexpected non-ASCII character (`y = 😀`) is reported with a range
   covering the whole character instead of a zero-width range.
+- A node header must be one bare word or quoted string. `n ) {`, `m 42 {`
+  and `k if {` used to parse with the stray token as the header; they are
+  now `scorium::parse::unexpected_token`. Dotted bare headers
+  (`cert site.pem {`) are accepted.
 
 ## [0.1.0] - 2026-08-31
 

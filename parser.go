@@ -560,14 +560,34 @@ func (p *parser) parseCallArgs(callee Expr) (Expr, error) {
 	return CallExpr{Callee: callee, Args: args}, nil
 }
 
+// parseHeader parses a node header: one bare word or quoted string
+// (scorium-spec §1). A bare header may be dotted (`cert.pem`) as long as
+// its parts touch. Anything else (`n ) {`, `m 42 {`, `k if {`) is an error.
 func (p *parser) parseHeader() (HeaderValue, error) {
 	tok := p.peek()
-	if tok.Kind == TokString {
+	switch tok.Kind {
+	case TokString:
 		p.advance()
 		return HeaderValue{Quoted: true, Text: tok.StringValue}, nil
+	case TokBareStr:
+		p.advance()
+		return HeaderValue{Quoted: false, Text: tok.Text}, nil
+	case TokIdent:
+		p.advance()
+		end := tok.Pos + len(tok.Text)
+		for p.peek().Kind == TokDot && p.peek().Pos == end && p.i+1 < len(p.tokens) {
+			next := p.tokens[p.i+1]
+			if next.Kind != TokIdent || next.Pos != end+1 {
+				break
+			}
+			p.advance()
+			p.advance()
+			end = next.Pos + len(next.Text)
+		}
+		return HeaderValue{Quoted: false, Text: p.source.Text[tok.Pos:end]}, nil
 	}
-	p.advance()
-	return HeaderValue{Quoted: false, Text: tok.Text}, nil
+	return HeaderValue{}, p.fail("scorium::parse::unexpected_token",
+		"expected a node header (a bare word or a quoted string) or `{`, found "+tokenKindName(tok.Kind)+" ("+strconv.Quote(tok.Text)+") at offset "+strconv.Itoa(tok.Pos), tok)
 }
 
 func (p *parser) parseExpr() (Expr, error) { return p.parseOr() }
