@@ -30,6 +30,7 @@ if errors.As(err, &se) && se.Code == "scorium::eval::division_by_zero" {
 | `scorium::lex::unterminated_string` | A quoted string has no closing quote. |
 | `scorium::lex::unterminated_comment` | A block comment has no closing `]]`. |
 | `scorium::lex::squeezed_operator` | A binary operator lacks required surrounding spaces. |
+| `scorium::lex::integer_out_of_range` | An integer literal does not fit in a signed 64-bit integer. |
 
 ## Parser (`scorium::parse`)
 

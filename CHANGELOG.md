@@ -27,6 +27,10 @@ versions.
   root widens only to the ancestor the path's own `..` components name.
   A `BaseDir` of `/` no longer denies every include, and a target that
   cannot be canonicalized is denied instead of read unchecked.
+- An integer literal outside the signed 64-bit range is now the new
+  `scorium::lex::integer_out_of_range` error instead of silently clamping
+  to the maximum. `-9223372036854775808` is out of range too (write
+  `-9223372036854775807 - 1`).
 
 ## [0.1.0] - 2026-08-31
 

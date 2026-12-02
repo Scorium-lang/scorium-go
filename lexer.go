@@ -271,7 +271,7 @@ func (l *Lexer) next() (Token, error) {
 		return l.lexColor(start)
 	}
 	if isDigitByte(ch) || (ch == '.' && isDigitByte(l.at(start+1))) {
-		return l.lexNumber(start), nil
+		return l.lexNumber(start)
 	}
 	if l.expectValue && (isIdentStartByte(ch) || (ch == '$' && isIdentStartByte(l.at(start+1)))) {
 		return l.lexValueBareRun(start), nil
@@ -438,7 +438,7 @@ func upperHex(s string) string {
 	return string(b)
 }
 
-func (l *Lexer) lexNumber(start int) Token {
+func (l *Lexer) lexNumber(start int) (Token, error) {
 	for l.pos < len(l.src) && isDigitByte(l.src[l.pos]) {
 		l.pos++
 	}
@@ -457,16 +457,23 @@ func (l *Lexer) lexNumber(start int) Token {
 		if after <= len(l.src) && l.src[l.pos:after] == unit && !isIdentContinueByte(l.at(after)) {
 			l.pos = after
 			amount, _ := strconv.ParseFloat(numText, 64)
-			return l.push(TokDuration, start, Token{DurationAmount: amount, DurationUnit: unit})
+			return l.push(TokDuration, start, Token{DurationAmount: amount, DurationUnit: unit}), nil
 		}
 	}
 
 	if isFloat {
 		f, _ := strconv.ParseFloat(numText, 64)
-		return l.push(TokFloat, start, Token{FloatValue: f})
+		return l.push(TokFloat, start, Token{FloatValue: f}), nil
 	}
-	n, _ := strconv.ParseInt(numText, 10, 64)
-	return l.push(TokInt, start, Token{IntValue: n})
+	n, err := strconv.ParseInt(numText, 10, 64)
+	if err != nil {
+		// Never clamp: a silently changed number is worse than an error.
+		// `-9223372036854775808` is also out of range (the minus is a
+		// separate operator); write `-9223372036854775807 - 1`.
+		return Token{}, l.fail("scorium::lex::integer_out_of_range",
+			"integer literal "+numText+" is outside the 64-bit signed range", start, l.pos)
+	}
+	return l.push(TokInt, start, Token{IntValue: n}), nil
 }
 
 // lexPlainIdent lexes a strict key/node-name identifier: letters,
