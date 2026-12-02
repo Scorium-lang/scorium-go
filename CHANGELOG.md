@@ -42,6 +42,8 @@ versions.
   `2024-01-15`, `1st`, `1.5e3`. `2024-01-15` used to evaluate as
   subtraction and `1920x1080` was an error. `1*2` and other squeezed
   operators stay `scorium::lex::squeezed_operator`.
+- An unexpected non-ASCII character (`y = 😀`) is reported with a range
+  covering the whole character instead of a zero-width range.
 
 ## [0.1.0] - 2026-08-31
 

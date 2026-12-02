@@ -1,6 +1,7 @@
 package scorium_test
 
 import (
+	"strings"
 	"testing"
 
 	scorium "github.com/Scorium-lang/scorium-go"
@@ -156,5 +157,21 @@ func TestDigitLedNumbersAndOperators(t *testing.T) {
 	// `--` still starts a comment right after a number.
 	if v := evalLeaf(t, "x = 5-- note\n", "x"); v.Int != 5 {
 		t.Errorf("5-- note = %+v", v)
+	}
+}
+
+// A non-ASCII character that cannot start a token used to get a one-byte
+// span inside the character, which the CLI reported as a zero-width range.
+func TestUnexpectedCharSpanCoversTheWholeCharacter(t *testing.T) {
+	_, err := scorium.Parse("x = 1\ny = 😀\n", scorium.ParseOptions{})
+	se, ok := err.(*scorium.ScoriumError)
+	if !ok || se.Code != "scorium::lex::unexpected_char" {
+		t.Fatalf("got %v", err)
+	}
+	if se.Span.Start != 10 || se.Span.End != 14 {
+		t.Fatalf("span = %+v, want 10..14", se.Span)
+	}
+	if !strings.Contains(se.Message, "😀") {
+		t.Fatalf("message = %q", se.Message)
 	}
 }

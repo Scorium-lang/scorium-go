@@ -3,6 +3,7 @@ package scorium
 import (
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // Lexer for scorium-spec §1. Two context-sensitive rules, both tracked
@@ -286,7 +287,10 @@ func (l *Lexer) next() (Token, error) {
 		return l.lexPlainIdent(start), nil
 	}
 
-	return Token{}, l.fail("scorium::lex::unexpected_char", "unexpected character "+strconv.QuoteRune(rune(ch))+" at offset "+strconv.Itoa(start), start, start+1)
+	// Cover the whole UTF-8 sequence: a one-byte span inside a multi-byte
+	// character collapses to a zero-width range in UTF-16 positions.
+	r, size := utf8.DecodeRuneInString(l.src[start:])
+	return Token{}, l.fail("scorium::lex::unexpected_char", "unexpected character "+strconv.QuoteRune(r)+" at offset "+strconv.Itoa(start), start, start+size)
 }
 
 // skipTrivia skips whitespace only (not newlines, not comments --

@@ -52,3 +52,12 @@ func TestVersionReportsPackageVersionNotLanguageVersion(t *testing.T) {
 		t.Fatalf("--version printed the language version %q, not the package version", got)
 	}
 }
+
+func TestNonASCIIUnexpectedCharRangeIsNotZeroWidth(t *testing.T) {
+	text := "x = 1\ny = 😀\n"
+	_, err := scorium.Parse(text, scorium.ParseOptions{SourceName: "c.scor"})
+	d := errorDiagnostic(err, text, "c.scor")
+	if d.Range.Start != (checkPosition{Line: 1, Character: 4}) || d.Range.End != (checkPosition{Line: 1, Character: 6}) {
+		t.Fatalf("range = %+v, want 1:4..1:6", d.Range)
+	}
+}
