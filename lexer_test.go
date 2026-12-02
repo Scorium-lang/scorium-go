@@ -109,3 +109,52 @@ func TestLeadingDotFloat(t *testing.T) {
 		t.Fatalf("darken(.5) = %+v", v)
 	}
 }
+
+// Digit-led words that are not exactly a number or duration are bare
+// strings (spec §1 "Words"); `2024-01-15` used to evaluate to 2008-ish
+// arithmetic and `1920x1080` was an error.
+func TestDigitLedWordsAreBareStrings(t *testing.T) {
+	for _, word := range []string{
+		"1920x1080", "10.0.0.1", "2024-01-15", "3270Medium", "1st", "1h",
+		"1.5e3", "1e5", "5.", "5.s", "1.2.3s", "1+2", "1-2", "1.5x", "4K", "1:2", "2x-large",
+	} {
+		v := evalLeaf(t, "x = "+word+"\n", "x")
+		if v.Kind != scorium.VString || v.Str != word {
+			t.Errorf("%s = %+v, want the string %q", word, v, word)
+		}
+	}
+	if v := evalLeaf(t, "x = [1920x1080, 1]\n", "x"); v.List[0].Str != "1920x1080" || v.List[1].Int != 1 {
+		t.Errorf("list = %+v", v)
+	}
+	if v := evalLeaf(t, "@w = 1920\nx = 1x$w\n", "x"); v.Str != "1x1920" {
+		t.Errorf("interpolated digit-led word = %+v", v)
+	}
+}
+
+func TestDigitLedNumbersAndOperators(t *testing.T) {
+	ints := map[string]int64{"1 + 2": 3, "1 - 2": -1, "1 -2": -1, "1- 2": -1, "-5": -5, "7 * 2": 14}
+	for src, want := range ints {
+		if v := evalLeaf(t, "x = "+src+"\n", "x"); v.Kind != scorium.VInt || v.Int != want {
+			t.Errorf("%s = %+v, want %d", src, v, want)
+		}
+	}
+	durations := map[string]float64{"5s": 5, "1.5m": 1.5, "250ms": 250, ".5s": 0.5}
+	for src, want := range durations {
+		if v := evalLeaf(t, "x = "+src+"\n", "x"); v.Kind != scorium.VDuration || v.DurationAmount != want {
+			t.Errorf("%s = %+v", src, v)
+		}
+	}
+	for _, src := range []string{"1*2", "1/2", "1%2", "1<2", "1>2", "1<=2", "1>=2", "1~=2", "1==2", "2x*3"} {
+		if code := parseCode(t, "x = "+src+"\n", scorium.ParseOptions{}); code != "scorium::lex::squeezed_operator" {
+			t.Errorf("%s: got %q, want scorium::lex::squeezed_operator", src, code)
+		}
+	}
+	// A digit-led word is never a key.
+	if code := parseCode(t, "1st = 2\n", scorium.ParseOptions{}); code != "scorium::parse::unexpected_token" {
+		t.Errorf("1st = 2: got %q", code)
+	}
+	// `--` still starts a comment right after a number.
+	if v := evalLeaf(t, "x = 5-- note\n", "x"); v.Int != 5 {
+		t.Errorf("5-- note = %+v", v)
+	}
+}

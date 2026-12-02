@@ -37,6 +37,11 @@ versions.
   still raises `scorium::eval::script_error`.
 - `.5` lexes as `Float(0.5)` and `.5s` as a duration (spec §1), instead of
   failing on a stray `.`.
+- A word that starts with a digit but is not exactly a number or duration
+  is a bare string, as in Rust (spec §1 "Words"): `1920x1080`, `10.0.0.1`,
+  `2024-01-15`, `1st`, `1.5e3`. `2024-01-15` used to evaluate as
+  subtraction and `1920x1080` was an error. `1*2` and other squeezed
+  operators stay `scorium::lex::squeezed_operator`.
 
 ## [0.1.0] - 2026-08-31
 

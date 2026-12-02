@@ -515,42 +515,132 @@ func upperHex(s string) string {
 	return string(b)
 }
 
-func (l *Lexer) lexNumber(start int) (Token, error) {
-	for l.pos < len(l.src) && isDigitByte(l.src[l.pos]) {
-		l.pos++
+// isWordDelimByte reports a byte that can never be part of a word
+// (scorium-spec §1 "Words"): whitespace and ( ) [ ] { } , " ' @ = #.
+func isWordDelimByte(b byte) bool {
+	switch b {
+	case ' ', '\t', '\r', '\n', '(', ')', '[', ']', '{', '}', ',', '"', '\'', '@', '=', '#':
+		return true
 	}
-	isFloat := false
-	if l.at(l.pos) == '.' && isDigitByte(l.at(l.pos+1)) && l.pos+1 < len(l.src) {
-		isFloat = true
-		l.pos++
-		for l.pos < len(l.src) && isDigitByte(l.src[l.pos]) {
-			l.pos++
-		}
-	}
-	numText := l.src[start:l.pos]
+	return false
+}
 
+// wordOperatorAt matches a binary operator at pos inside a word, longest
+// first, returning its length (0 for none).
+func (l *Lexer) wordOperatorAt(pos int) int {
+	switch l.at(pos) {
+	case '<', '>':
+		if l.at(pos+1) == '=' {
+			return 2
+		}
+		return 1
+	case '~':
+		if l.at(pos+1) == '=' {
+			return 2
+		}
+	case '+', '-', '*', '/', '%':
+		return 1
+	}
+	return 0
+}
+
+// lexNumber lexes a word that starts with a digit (or `.digit`) using
+// the spec's word rule, then classifies it: an int, a float, a duration,
+// or, for anything else (`1920x1080`, `10.0.0.1`, `2024-01-15`, `1st`,
+// `1.5e3`), a bare string. A squeezed `+`/`-` joins the word; any other
+// squeezed operator is a squeezed_operator error.
+func (l *Lexer) lexNumber(start int) (Token, error) {
+	for l.pos < len(l.src) {
+		ch := l.src[l.pos]
+		if isWordDelimByte(ch) || (ch == '-' && l.at(l.pos+1) == '-') {
+			break
+		}
+		if opLen := l.wordOperatorAt(l.pos); opLen > 0 {
+			after := l.pos + opLen
+			squeezed := after < len(l.src) && !isWordDelimByte(l.src[after]) &&
+				!(l.src[after] == '-' && l.at(after+1) == '-')
+			if !squeezed {
+				break
+			}
+			if ch == '+' || ch == '-' {
+				l.pos++
+				continue
+			}
+			op := l.src[l.pos:after]
+			return Token{}, l.fail("scorium::lex::squeezed_operator",
+				"operators in expressions require spaces around them; write \""+l.src[start:l.pos]+" "+op+" "+l.src[after:after+1]+"\"",
+				l.pos, after)
+		}
+		l.pos++
+	}
+	word := l.src[start:l.pos]
+
+	if isDigits(word) {
+		n, err := strconv.ParseInt(word, 10, 64)
+		if err != nil {
+			// Never clamp: a silently changed number is worse than an
+			// error. `-9223372036854775808` is also out of range (the
+			// minus is a separate operator); write
+			// `-9223372036854775807 - 1`.
+			return Token{}, l.fail("scorium::lex::integer_out_of_range",
+				"integer literal "+word+" is outside the 64-bit signed range", start, l.pos)
+		}
+		return l.push(TokInt, start, Token{IntValue: n}), nil
+	}
+	if isPlainFloat(word) {
+		f, _ := strconv.ParseFloat(word, 64)
+		return l.push(TokFloat, start, Token{FloatValue: f}), nil
+	}
 	for _, unit := range durationUnits {
-		after := l.pos + len(unit)
-		if after <= len(l.src) && l.src[l.pos:after] == unit && !isIdentContinueByte(l.at(after)) {
-			l.pos = after
-			amount, _ := strconv.ParseFloat(numText, 64)
+		if num, ok := strings.CutSuffix(word, unit); ok && (isDigits(num) || isPlainFloat(num)) {
+			amount, _ := strconv.ParseFloat(num, 64)
 			return l.push(TokDuration, start, Token{DurationAmount: amount, DurationUnit: unit}), nil
 		}
 	}
+	return l.push(TokBareStr, start, Token{BareParts: splitInterpolation(word)}), nil
+}
 
-	if isFloat {
-		f, _ := strconv.ParseFloat(numText, 64)
-		return l.push(TokFloat, start, Token{FloatValue: f}), nil
+func isDigits(s string) bool {
+	if s == "" {
+		return false
 	}
-	n, err := strconv.ParseInt(numText, 10, 64)
-	if err != nil {
-		// Never clamp: a silently changed number is worse than an error.
-		// `-9223372036854775808` is also out of range (the minus is a
-		// separate operator); write `-9223372036854775807 - 1`.
-		return Token{}, l.fail("scorium::lex::integer_out_of_range",
-			"integer literal "+numText+" is outside the 64-bit signed range", start, l.pos)
+	for i := 0; i < len(s); i++ {
+		if !isDigitByte(s[i]) {
+			return false
+		}
 	}
-	return l.push(TokInt, start, Token{IntValue: n}), nil
+	return true
+}
+
+// isPlainFloat matches `digit+ '.' digit+` or `'.' digit+`.
+func isPlainFloat(s string) bool {
+	intPart, frac, ok := strings.Cut(s, ".")
+	return ok && isDigits(frac) && (intPart == "" || isDigits(intPart))
+}
+
+// splitInterpolation splits a word into literal text and `$name` parts.
+func splitInterpolation(word string) []BarePart {
+	var parts []BarePart
+	litStart := 0
+	for i := 0; i < len(word); i++ {
+		if word[i] != '$' || i+1 >= len(word) || !isIdentStartByte(word[i+1]) {
+			continue
+		}
+		if i > litStart {
+			parts = append(parts, BarePart{Kind: BarePartLit, Text: word[litStart:i]})
+		}
+		nameEnd := i + 1
+		for nameEnd < len(word) && isIdentContinueByte(word[nameEnd]) {
+			nameEnd++
+		}
+		parts = append(parts, BarePart{Kind: BarePartInterp, Name: word[i+1 : nameEnd]})
+		litStart = nameEnd
+		i = nameEnd - 1
+	}
+	if litStart < len(word) || len(parts) == 0 {
+		parts = append(parts, BarePart{Kind: BarePartLit, Text: word[litStart:]})
+	}
+	return parts
 }
 
 // lexPlainIdent lexes a strict key/node-name identifier: letters,
