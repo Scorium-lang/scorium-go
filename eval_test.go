@@ -3,6 +3,7 @@ package scorium_test
 import (
 	"errors"
 	"os"
+	"strings"
 	"testing"
 
 	scorium "github.com/Scorium-lang/scorium-go"
@@ -254,4 +255,50 @@ func TestFloatForLoopVariable(t *testing.T) {
 			t.Fatalf("%q: got %q", src, code)
 		}
 	}
+}
+
+func entryKeys(entries []scorium.Entry) []string {
+	var keys []string
+	for _, e := range entries {
+		switch v := e.(type) {
+		case *scorium.LeafEntry:
+			keys = append(keys, v.Key+"="+v.Value.String())
+		case *scorium.NodeEntry:
+			keys = append(keys, v.Name+"{"+strings.Join(entryKeys(v.Children), ",")+"}")
+		}
+	}
+	return keys
+}
+
+func assertEntries(t *testing.T, src, want string) {
+	t.Helper()
+	entries, code := evalCode(t, src, scorium.EvalOptions{})
+	if code != "" {
+		t.Fatalf("%q: unexpected %s", src, code)
+	}
+	if got := strings.Join(entryKeys(entries), " "); got != want {
+		t.Errorf("%q:\n got %s\nwant %s", src, got, want)
+	}
+}
+
+// `key = value` inside a node body used to reassign any enclosing local
+// of the same name, so a node could never emit a leaf whose key matched
+// an outer local (scorium-spec §1 Reassignment, decision A3).
+func TestReassignmentStopsAtNodeBoundaries(t *testing.T) {
+	assertEntries(t, "local port = 80\nservice {\n    port = port\n}\nafter = port\n",
+		"service{port=80} after=80")
+	assertEntries(t, "local n = 1\nouter {\n    local n = 2\n    inner {\n        n = 3\n    }\n    seen = n\n}\n",
+		"outer{inner{n=3},seen=2}")
+	// Within one node body, nested blocks still reassign its locals.
+	assertEntries(t, "n {\n    local c = 0\n    while c < 3 do\n        c = c + 1\n    end\n    if true then\n        c = c * 10\n    end\n    count = c\n}\n",
+		"n{count=30}")
+	// Top level keeps reassigning as before.
+	assertEntries(t, "local c = 1\nc = 2\nx = c\n", "x=2")
+}
+
+// Parameters and loop variables are never reassignable by `key = value`.
+func TestParametersAndLoopVariablesAreNotReassigned(t *testing.T) {
+	assertEntries(t, "fn f(a) {\n    a = a + 1\n    return a\n}\nx = f(1)\n", "a=2 x=1")
+	assertEntries(t, "fn svc(port) {\n    service {\n        port = port\n    }\n}\nsvc(8080)\n", "service{port=8080}")
+	assertEntries(t, "for i = 1, 2 do\n    i = i * 10\nend\n", "i=10 i=20")
 }

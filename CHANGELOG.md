@@ -61,6 +61,11 @@ versions.
   runs once instead of never terminating, and a step that would overflow
   ends the loop. A whole float loop value outside the 64-bit range stays
   a float, so results no longer depend on the CPU architecture.
+- Reassignment stops at node boundaries: inside a node body, `key =
+  value` updates a `local` only if it was declared in that same body;
+  otherwise it emits a leaf (`service { port = port }` now emits `port`
+  even when an outer local is called `port`). Parameters and loop
+  variables are still never reassigned.
 
 ## [0.1.0] - 2026-08-31
 

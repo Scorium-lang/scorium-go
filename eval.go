@@ -146,6 +146,10 @@ type evalCtx struct {
 	// matches scorium-js's ctx.locals being the same array reference
 	// across a `{...ctx, sink: children}` spread.
 	locals *[]frame
+	// nodeBoundaries holds len(*locals) at the start of each open node
+	// body, innermost last. `key = value` only reassigns a local declared
+	// at or above the innermost boundary (scorium-spec §1 Reassignment).
+	nodeBoundaries *[]int
 	// fn definitions: one flat scope (scorium-rust's own model is flat
 	// too). A shared map.
 	functions     map[string]*FnDef
@@ -207,11 +211,13 @@ func Evaluate(doc *Document, options EvalOptions) ([]Entry, error) {
 		source = &SourceFile{Name: "<input>", Text: ""}
 	}
 	locals := []frame{{}}
+	boundaries := []int{}
 	sink := []Entry{}
 	ctx := &evalCtx{
 		source:               source,
 		atVars:               map[string]Value{},
 		locals:               &locals,
+		nodeBoundaries:       &boundaries,
 		functions:            map[string]*FnDef{},
 		hostFunctions:        options.HostFunctions,
 		hostValues:           options.HostValues,
@@ -312,13 +318,20 @@ func isBound(ctx *evalCtx, name string) bool {
 	return false
 }
 
-// setLocalIfExists implements §1's leaf-reassignment rule: only a local
-// binding is updated in place; a param/loop-var binding of the same
-// name is NOT reassigned (the leaf still emits). Stops at the first
-// (innermost) match either way -- lexical shadowing.
+// setLocalIfExists implements §1's leaf-reassignment rule: only a
+// `local` declared inside the innermost open node body (or anywhere, at
+// top level) is updated in place. Reassignment stops at the node
+// boundary, so `service { port = port }` emits a leaf even when an outer
+// local is called `port`. A param/loop-var binding is never reassigned
+// (the leaf still emits). Stops at the first (innermost) match either
+// way -- lexical shadowing.
 func setLocalIfExists(ctx *evalCtx, name string, value Value) bool {
 	locals := *ctx.locals
-	for idx := len(locals) - 1; idx >= 0; idx-- {
+	boundary := 0
+	if bounds := *ctx.nodeBoundaries; len(bounds) > 0 {
+		boundary = bounds[len(bounds)-1]
+	}
+	for idx := len(locals) - 1; idx >= boundary; idx-- {
 		if b, ok := locals[idx][name]; ok {
 			if !b.reassignable {
 				return false
@@ -381,7 +394,9 @@ func evalItemInner(item Item, ctx *evalCtx) (flow, error) {
 		children := []Entry{}
 		childCtx := *ctx
 		childCtx.sink = &children
+		*ctx.nodeBoundaries = append(*ctx.nodeBoundaries, len(*ctx.locals))
 		f, err := evalBlockScoped(it.Body, &childCtx)
+		*ctx.nodeBoundaries = (*ctx.nodeBoundaries)[:len(*ctx.nodeBoundaries)-1]
 		if err != nil {
 			return flow{}, err
 		}
