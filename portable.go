@@ -142,5 +142,5 @@ func portableFloat(value float64) string {
 	if math.IsInf(value, -1) {
 		return "-inf"
 	}
-	return strconv.FormatFloat(value, 'g', -1, 64)
+	return formatFloatPlain(value) // shortest round-trip, no exponent
 }

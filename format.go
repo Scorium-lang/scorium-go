@@ -340,24 +340,24 @@ func isWholeFloat(f float64) bool {
 	return !math.IsNaN(f) && !math.IsInf(f, 0) && f == math.Trunc(f)
 }
 
-// formatFloat renders a float for source output. Whole-number floats
-// always print with an explicit decimal point (1.0, never 1) so
-// re-lexing produces a Float again, not an Int -- printing 1 would
-// silently change the value's type.
+// formatFloat renders a float for source output: the shortest decimal
+// that round-trips, never exponent notation (scorium-spec §4). Whole
+// floats keep an explicit `.0` (1.0, never 1) so re-lexing produces a
+// Float again, not an Int. strconv's 'f' with a fixed precision would
+// print the exact binary expansion instead (1e23 as
+// 99999999999999991611392.0).
 func formatFloat(f float64) string {
-	if isWholeFloat(f) {
-		return strconv.FormatFloat(f, 'f', 1, 64)
+	s := formatFloatPlain(f)
+	if isWholeFloat(f) && !strings.Contains(s, ".") {
+		s += ".0"
 	}
-	return formatFloatPlain(f)
+	return s
 }
 
 // formatDurationAmount renders a duration's amount for source output.
 // Durations don't have the Int/Float ambiguity: 600 and 600.0 both
 // re-lex as the same duration literal, so the shorter form is used for
-// a whole-number amount.
+// a whole-number amount. Never clamped, never in exponent notation.
 func formatDurationAmount(f float64) string {
-	if isWholeFloat(f) {
-		return strconv.FormatFloat(f, 'f', 0, 64)
-	}
 	return formatFloatPlain(f)
 }

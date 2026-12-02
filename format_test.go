@@ -82,3 +82,16 @@ func TestFormatBlockEdges(t *testing.T) {
 	assertFormats(t, "while false do\n# w\nend\n", "while false do\n    # w\nend\n")
 	assertFormats(t, "a {\n    b {\n        x = 1\n        # inner\n    }\n    # outer\n}\n", "a {\n    b {\n        x = 1\n        # inner\n    }\n    # outer\n}\n")
 }
+
+// Whole floats printed their exact binary expansion (1e23 became
+// 99999999999999991611392.0); parse --json used exponent notation.
+func TestFormatFloatDigits(t *testing.T) {
+	assertFormats(t, "x = 100000000000000000000000.0\n", "x = 100000000000000000000000.0\n")
+	assertFormats(t, "y = 0.0000001\n", "y = 0.0000001\n")
+	assertFormats(t, "z = 1.0\n", "z = 1.0\n")
+	assertFormats(t, "w = 0.1\n", "w = 0.1\n")
+	assertFormats(t, "v = -0.0\n", "v = -0.0\n")
+	assertFormats(t, "d = 100000000000000000000000ms\n", "d = 100000000000000000000000ms\n")
+	assertFormats(t, "e = 10000000000000000000ms\n", "e = 10000000000000000000ms\n")
+	assertFormats(t, "f = 1.5s\n", "f = 1.5s\n")
+}

@@ -78,6 +78,9 @@ versions.
   `elseif` or `else` (they were deleted), drops a blank line directly
   after `{`, and formats a file that starts with blank lines the same way
   on every run.
+- `fmt` writes whole floats and durations with their shortest round-trip
+  digits (`100000000000000000000000.0`, not `99999999999999991611392.0`),
+  and `parse --json` no longer uses exponent notation for floats.
 
 ## [0.1.0] - 2026-08-31
 

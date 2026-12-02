@@ -43,3 +43,19 @@ func TestPortableASTEmptyParametersIsAnArray(t *testing.T) {
 		t.Fatalf("encoded = %s", encoded)
 	}
 }
+
+func TestPortableASTFloatsHaveNoExponent(t *testing.T) {
+	document, err := Parse("x = 100000000000000000000000.0\ny = 0.0000001\nz = 1.0\n", ParseOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(PortableAST(document))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"100000000000000000000000"`, `"0.0000001"`, `"value":"1"`} {
+		if !strings.Contains(string(encoded), want) {
+			t.Errorf("missing %s in %s", want, encoded)
+		}
+	}
+}
