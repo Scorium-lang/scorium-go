@@ -110,6 +110,26 @@ type frame map[string]*binding
 type evalBudget struct {
 	loopIterationsUsed int
 	callDepth          int
+	// nesting counts evalItem/evalExpr frames currently on the Go stack,
+	// so a host that raises MaxFunctionCallDepth past what the stack can
+	// hold gets call_depth_exceeded instead of a fatal stack overflow.
+	nesting int
+}
+
+// maxEvalNesting bounds evalItem/evalExpr recursion. Parse already caps
+// syntactic nesting, so only Scorium function recursion can approach it;
+// at roughly 2 KB of Go stack per level it stays far below Go's default
+// 1 GB maximum stack.
+const maxEvalNesting = 50_000
+
+func enterNesting(ctx *evalCtx) error {
+	ctx.budget.nesting++
+	if ctx.budget.nesting > maxEvalNesting {
+		ctx.budget.nesting--
+		return newBareError("scorium::eval::call_depth_exceeded",
+			fmt.Sprintf("evaluation nested deeper than %d levels; this function may recurse forever", maxEvalNesting))
+	}
+	return nil
 }
 
 type evalCtx struct {
@@ -309,7 +329,14 @@ func setLocalIfExists(ctx *evalCtx, name string, value Value) bool {
 }
 
 func evalItem(item Item, ctx *evalCtx) (flow, error) {
+	if err := enterNesting(ctx); err != nil {
+		if se, ok := err.(*ScoriumError); ok {
+			se.AttachSpan(ctx.source, item.ItemSpan())
+		}
+		return flow{}, err
+	}
 	f, err := evalItemInner(item, ctx)
+	ctx.budget.nesting--
 	if err != nil {
 		if se, ok := err.(*ScoriumError); ok {
 			se.AttachSpan(ctx.source, item.ItemSpan())
@@ -678,6 +705,15 @@ func requireNumber(v Value) (float64, error) {
 }
 
 func evalExpr(expr Expr, ctx *evalCtx) (Value, error) {
+	if err := enterNesting(ctx); err != nil {
+		return Value{}, err
+	}
+	v, err := evalExprInner(expr, ctx)
+	ctx.budget.nesting--
+	return v, err
+}
+
+func evalExprInner(expr Expr, ctx *evalCtx) (Value, error) {
 	switch e := expr.(type) {
 	case IntExpr:
 		return IntValue(e.Value), nil

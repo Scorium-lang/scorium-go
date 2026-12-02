@@ -192,3 +192,15 @@ func writeFile(t *testing.T, path, content string) {
 		t.Fatalf("write %s: %v", path, err)
 	}
 }
+
+// A host may raise MaxFunctionCallDepth far past what the Go stack can
+// hold; deep recursion must still end in a diagnostic, not a crash.
+func TestHugeCallDepthLimitDoesNotOverflowTheStack(t *testing.T) {
+	src := "fn f(n) {\n  if n > 0 then\n    return f(n - 1)\n  end\n  return 0\n}\nx = f(10000000)\n"
+	_, code := evalCode(t, src, scorium.EvalOptions{
+		Sandbox: &scorium.SandboxOptions{MaxLoopIterations: 1_000_000, MaxFunctionCallDepth: 1 << 30},
+	})
+	if code != "scorium::eval::call_depth_exceeded" {
+		t.Fatalf("got %q, want scorium::eval::call_depth_exceeded", code)
+	}
+}
