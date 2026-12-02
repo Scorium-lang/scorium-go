@@ -50,6 +50,9 @@ versions.
   (`cert site.pem {`) are accepted.
 - `parse --json` encodes a parameterless function's `parameters` as `[]`
   instead of `null`.
+- `eval --json` and `parse --json` print exactly one JSON value on stdout
+  even when they fail: the `check --json` result shape with `ok: false`
+  and the diagnostic. JSON output no longer escapes `<`, `>` and `&`.
 
 ## [0.1.0] - 2026-08-31
 

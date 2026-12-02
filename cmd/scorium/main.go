@@ -138,6 +138,16 @@ type checkDiagnostic struct {
 	Related  []any      `json:"related"`
 }
 
+// printJSON writes v as the one JSON value of a --json command. HTML
+// escaping is off so `<`, `>` and `&` in messages and strings stay
+// literal instead of becoming \u003c and friends.
+func printJSON(v any) error {
+	encoder := json.NewEncoder(os.Stdout)
+	encoder.SetEscapeHTML(false)
+	encoder.SetIndent("", "  ")
+	return encoder.Encode(v)
+}
+
 func printCheckJSON(path string, ok bool, entries *int, diagnostics []checkDiagnostic) {
 	result := map[string]any{
 		"ok":               ok,
@@ -148,8 +158,21 @@ func printCheckJSON(path string, ok bool, entries *int, diagnostics []checkDiagn
 	if entries != nil {
 		result["entries"] = *entries
 	}
-	encoded, _ := json.MarshalIndent(result, "", "  ")
-	fmt.Println(string(encoded))
+	_ = printJSON(result)
+}
+
+// printFailureJSON is the diagnostic envelope parse --json and eval --json
+// print when they fail, so JSON mode always writes exactly one JSON value
+// (tooling contract v1). It is check --json's result shape with ok false.
+func printFailureJSON(path string, diagnostic checkDiagnostic) {
+	printCheckJSON(path, false, nil, []checkDiagnostic{diagnostic})
+}
+
+func ioDiagnostic(path string, err error) checkDiagnostic {
+	return checkDiagnostic{
+		Code: "scorium::cli::io", Stage: "cli", Severity: "error", Message: err.Error(), Source: path,
+		Range: checkRange{Start: checkPosition{}, End: checkPosition{}}, Related: []any{},
+	}
 }
 
 func diagnosticStage(code string) string {
@@ -215,10 +238,7 @@ func runCheck(path string, jsonOut bool) int {
 	data, readErr := os.ReadFile(path)
 	if readErr != nil {
 		if jsonOut {
-			printCheckJSON(path, false, nil, []checkDiagnostic{{
-				Code: "scorium::cli::io", Stage: "cli", Severity: "error", Message: readErr.Error(), Source: path,
-				Range: checkRange{Start: checkPosition{}, End: checkPosition{}}, Related: []any{},
-			}})
+			printCheckJSON(path, false, nil, []checkDiagnostic{ioDiagnostic(path, readErr)})
 		} else {
 			fmt.Fprintf(os.Stderr, "error: cannot read %s: %v\n", path, readErr)
 		}
@@ -253,20 +273,33 @@ func runCheck(path string, jsonOut bool) int {
 }
 
 func runParse(path string, jsonOut bool) int {
-	text, ok := readSource(path)
-	if !ok {
+	data, readErr := os.ReadFile(path)
+	if readErr != nil {
+		if jsonOut {
+			printFailureJSON(path, ioDiagnostic(path, readErr))
+		} else {
+			fmt.Fprintf(os.Stderr, "error: cannot read %s: %v\n", path, readErr)
+		}
 		return 1
 	}
+	text := string(data)
 	doc, err := scorium.Parse(text, scorium.ParseOptions{SourceName: path})
 	if err != nil {
-		reportError(err, path)
+		if jsonOut {
+			printFailureJSON(path, errorDiagnostic(err, text, path))
+		} else {
+			reportError(err, path)
+		}
 		return 1
 	}
-	var output any = doc
 	if jsonOut {
-		output = scorium.PortableAST(doc)
+		if err := printJSON(scorium.PortableAST(doc)); err != nil {
+			fmt.Fprintf(os.Stderr, "error: cannot encode parse tree: %v\n", err)
+			return 1
+		}
+		return 0
 	}
-	encoded, jsonErr := json.MarshalIndent(output, "", "  ")
+	encoded, jsonErr := json.MarshalIndent(doc, "", "  ")
 	if jsonErr != nil {
 		fmt.Fprintf(os.Stderr, "error: cannot encode parse tree: %v\n", jsonErr)
 		return 1
@@ -303,28 +336,38 @@ func runFmt(path string, check bool) int {
 }
 
 func runEval(path string, jsonOut bool) int {
-	text, ok := readSource(path)
-	if !ok {
+	data, readErr := os.ReadFile(path)
+	if readErr != nil {
+		if jsonOut {
+			printFailureJSON(path, ioDiagnostic(path, readErr))
+		} else {
+			fmt.Fprintf(os.Stderr, "error: cannot read %s: %v\n", path, readErr)
+		}
+		return 1
+	}
+	text := string(data)
+	fail := func(err error) int {
+		if jsonOut {
+			printFailureJSON(path, errorDiagnostic(err, text, path))
+		} else {
+			reportError(err, path)
+		}
 		return 1
 	}
 	doc, err := scorium.Parse(text, scorium.ParseOptions{SourceName: path})
 	if err != nil {
-		reportError(err, path)
-		return 1
+		return fail(err)
 	}
 	entries, err := scorium.Evaluate(doc, scorium.EvalOptions{BaseDir: filepath.Dir(path)})
 	if err != nil {
-		reportError(err, path)
-		return 1
+		return fail(err)
 	}
 	if jsonOut {
 		encoded := map[string]any{"type": "entries", "value": entriesToJSON(entries)}
-		out, err := json.MarshalIndent(encoded, "", "  ")
-		if err != nil {
+		if err := printJSON(encoded); err != nil {
 			fmt.Fprintf(os.Stderr, "error: cannot encode entries: %v\n", err)
 			return 1
 		}
-		fmt.Println(string(out))
 		return 0
 	}
 	printEntries(entries, 0)
