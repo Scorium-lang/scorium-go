@@ -48,6 +48,8 @@ versions.
   and `k if {` used to parse with the stray token as the header; they are
   now `scorium::parse::unexpected_token`. Dotted bare headers
   (`cert site.pem {`) are accepted.
+- `parse --json` encodes a parameterless function's `parameters` as `[]`
+  instead of `null`.
 
 ## [0.1.0] - 2026-08-31
 

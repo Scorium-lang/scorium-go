@@ -2,6 +2,7 @@ package scorium
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -25,5 +26,20 @@ func TestPortableASTUsesStableNumericAndHeaderShapes(t *testing.T) {
 	node := items[0].(map[string]any)
 	if node["kind"] != "node" || node["header"].(map[string]any)["kind"] != "quoted" {
 		t.Fatalf("node = %#v", node)
+	}
+}
+
+// A parameterless fn used to encode "parameters": null.
+func TestPortableASTEmptyParametersIsAnArray(t *testing.T) {
+	document, err := Parse("fn f() {\n}\n", ParseOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(PortableAST(document))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(encoded), `"parameters":[]`) {
+		t.Fatalf("encoded = %s", encoded)
 	}
 }

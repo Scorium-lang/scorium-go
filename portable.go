@@ -65,7 +65,8 @@ func portableItem(item Item) any {
 		}
 		return map[string]any{"kind": "return", "value": value}
 	case *FnDef:
-		return map[string]any{"kind": "function", "name": item.Name, "parameters": item.Params, "body": portableItems(item.Body)}
+		parameters := append([]string{}, item.Params...) // [] not null for fn f()
+		return map[string]any{"kind": "function", "name": item.Name, "parameters": parameters, "body": portableItems(item.Body)}
 	case *ExprStmt:
 		return map[string]any{"kind": "call", "expression": portableExpr(item.Expr)}
 	case *ScriptBlock:
