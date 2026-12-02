@@ -29,10 +29,12 @@ versions.
   hold now gets `scorium::eval::call_depth_exceeded` from deep recursion
   instead of a fatal stack overflow.
 - `AllowParentTraversal` no longer switches off every containment check:
-  absolute include paths and symlink escapes stay denied with it, and the
-  root widens only to the ancestor the path's own `..` components name.
-  A `BaseDir` of `/` no longer denies every include, and a target that
-  cannot be canonicalized is denied instead of read unchecked.
+  absolute include paths and symlink escapes stay denied with it, and
+  `..` may only move between directories inside the allowed root. The
+  root is the top-level `BaseDir` for the whole evaluation, so a nested
+  file may include `../theme.scor` (with the opt-in) as long as it stays
+  inside. A `BaseDir` of `/` no longer denies every include, and a target
+  that cannot be canonicalized is denied instead of read unchecked.
 - An integer literal outside the signed 64-bit range is now the new
   `scorium::lex::integer_out_of_range` error instead of silently clamping
   to the maximum. `-9223372036854775808` is out of range too (write

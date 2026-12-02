@@ -55,12 +55,14 @@ absolute, canonicalizes both the include root and the resolved target
 (via `filepath.EvalSymlinks`), and requires the target to stay under the
 canonical root. The file that passed the check is the file that is read.
 
-- With `AllowParentTraversal`, the root widens only to the highest
-  directory the path's own `..` components name (`../shared/x.scor` from
-  `/cfg/app` may read anything under `/cfg`). A symlink never widens it.
-- Canonicalization failure denies the include (fail closed). The one
-  exception is a missing file whose nearest existing ancestor is inside
-  the root: that reports `scorium::eval::include_io`.
+- The allowed root is the top-level `BaseDir`, fixed for the whole
+  evaluation. An included file resolves its own include paths from its
+  own directory, but containment is always checked against that root.
+  With `AllowParentTraversal`, `..` can move between directories inside
+  the root (`sub/a.scor` including `../theme.scor`), never out of it.
+- A missing target is checked on its nearest existing ancestor: inside
+  the root it reports `scorium::eval::include_io`, outside it is denied.
+  Any other canonicalization failure denies the include (fail closed).
 - A `BaseDir` of `/` works: everything below it is inside the root.
 
 ## The host's own responsibility

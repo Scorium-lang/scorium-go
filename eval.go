@@ -163,10 +163,13 @@ type evalCtx struct {
 	// Where relative `include` paths resolve from -- changes to the
 	// included file's own directory inside its evaluation (scorium-rust
 	// does the same).
-	baseDir              string
-	includePolicy        IncludePolicy
-	includeResolver      IncludeResolver
-	includeStack         []string
+	baseDir         string
+	includePolicy   IncludePolicy
+	includeResolver IncludeResolver
+	includeStack    []string
+	// includeRoot is the allowed root, fixed for the whole evaluation:
+	// the top-level BaseDir, canonicalized on first use (scorium-spec §6).
+	includeRoot          *includeRoot
 	maxLoopIterations    int
 	maxFunctionCallDepth int
 	budget               *evalBudget
@@ -225,6 +228,7 @@ func Evaluate(doc *Document, options EvalOptions) ([]Entry, error) {
 		baseDir:              baseDir,
 		includePolicy:        includePolicy,
 		includeResolver:      options.IncludeResolver,
+		includeRoot:          &includeRoot{dir: baseDir},
 		maxLoopIterations:    sandbox.MaxLoopIterations,
 		maxFunctionCallDepth: sandbox.MaxFunctionCallDepth,
 		budget:               &evalBudget{},
@@ -612,18 +616,43 @@ type includeTarget struct {
 	Missing   bool
 }
 
+// includeRoot lazily canonicalizes the evaluation's allowed root, so an
+// evaluation without includes never touches the filesystem.
+type includeRoot struct {
+	dir       string
+	resolved  bool
+	canonical string
+	err       error
+}
+
+func (r *includeRoot) get() (string, error) {
+	if !r.resolved {
+		r.resolved = true
+		// A relative root ("" or "." from filepath.Dir("main.scor")) is
+		// made absolute first; otherwise its canonical form never
+		// prefixes a canonical target and every include is denied.
+		abs, err := filepath.Abs(r.dir)
+		if err == nil {
+			abs, err = filepath.EvalSymlinks(abs)
+		}
+		r.canonical, r.err = abs, err
+	}
+	return r.canonical, r.err
+}
+
 // checkIncludePath enforces path containment (scorium-spec §6):
 //
 //  1. An absolute path is always denied. A textual `..` component is
 //     denied unless the host opted into AllowParentTraversal.
-//  2. The base dir is made absolute and canonicalized; failure denies.
-//  3. The target is canonicalized and must lie inside the root: the
-//     canonical base, or, with AllowParentTraversal, the highest ancestor
-//     the path's own `..` components climb to. A symlink can never widen
-//     the root, so symlink escapes stay denied under either policy.
-//  4. A target that cannot be canonicalized is denied (fail closed),
-//     except a plain missing file whose nearest existing ancestor is
-//     inside the root, which reports include_io.
+//  2. The allowed root -- the top-level BaseDir, fixed for the whole
+//     evaluation -- is made absolute and canonicalized; failure denies.
+//  3. The target, resolved against the including file's own directory,
+//     is canonicalized and must lie inside the root. With
+//     AllowParentTraversal, `..` can move between directories inside the
+//     root, never out of it; symlink escapes are denied either way.
+//  4. A missing target is checked on its nearest existing ancestor: inside
+//     the root it reports include_io, outside it is denied. Any other
+//     canonicalization failure denies (fail closed).
 func checkIncludePath(pathStr string, ctx *evalCtx) (includeTarget, error) {
 	if !ctx.includePolicy.Enabled {
 		return includeTarget{}, newBareError("scorium::eval::includes_disabled", "`include` is disabled by the host application")
@@ -637,22 +666,18 @@ func checkIncludePath(pathStr string, ctx *evalCtx) (includeTarget, error) {
 	if !ctx.includePolicy.AllowParentTraversal && hasParentTraversalComponent(pathStr) {
 		return includeTarget{}, denied("is not allowed by the host's path policy")
 	}
-	// A relative base dir ("" or "." from filepath.Dir("main.scor")) would
-	// canonicalize to a relative path that never prefixes the canonical
-	// target, denying every include. Make it absolute first.
-	absBase, err := filepath.Abs(ctx.baseDir)
+	root, err := ctx.includeRoot.get()
 	if err != nil {
 		return includeTarget{}, denied("cannot be checked: the include root is unavailable")
 	}
-	canonicalBase, err := filepath.EvalSymlinks(absBase)
+	base, err := filepath.Abs(ctx.baseDir)
+	if err == nil {
+		base, err = filepath.EvalSymlinks(base)
+	}
 	if err != nil {
-		return includeTarget{}, denied("cannot be checked: the include root is unavailable")
+		return includeTarget{}, denied("cannot be checked: the including directory is unavailable")
 	}
-	root := canonicalBase
-	if ctx.includePolicy.AllowParentTraversal {
-		root = highestAncestor(canonicalBase, pathStr)
-	}
-	resolved := filepath.Join(canonicalBase, pathStr)
+	resolved := filepath.Join(base, pathStr)
 	canonicalTarget, err := filepath.EvalSymlinks(resolved)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -670,26 +695,6 @@ func checkIncludePath(pathStr string, ctx *evalCtx) (includeTarget, error) {
 
 func isAbsoluteIncludePath(p string) bool {
 	return filepath.IsAbs(p) || filepath.VolumeName(p) != "" || strings.HasPrefix(p, "/") || strings.HasPrefix(p, "\\")
-}
-
-// highestAncestor walks pathStr's components lexically from base and
-// returns the highest directory reached: the root that the path's own
-// `..` components explicitly name.
-func highestAncestor(base, pathStr string) string {
-	current, highest := base, base
-	for _, part := range strings.FieldsFunc(pathStr, func(r rune) bool { return r == '/' || r == '\\' }) {
-		switch part {
-		case ".":
-		case "..":
-			current = filepath.Dir(current)
-			if len(current) < len(highest) {
-				highest = current
-			}
-		default:
-			current = filepath.Join(current, part)
-		}
-	}
-	return highest
 }
 
 // nearestExistingAncestor canonicalizes the closest ancestor of p that

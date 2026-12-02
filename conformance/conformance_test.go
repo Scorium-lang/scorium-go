@@ -330,7 +330,11 @@ func loadFixtureSource(t *testing.T, fx fixture) (source, sourceName string, cle
 		t.Fatalf("create temp dir: %v", err)
 	}
 	for name, content := range fx.Files {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+		path := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatalf("create fixture directory for %s: %v", name, err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 			t.Fatalf("write fixture file %s: %v", name, err)
 		}
 	}

@@ -110,7 +110,8 @@ func TestIncludeContainment(t *testing.T) {
 		{"plain", root, deny, "ok.scor", ""},
 		{"nested dir", root, deny, "sub/inner.scor", ""},
 		{"parent denied by default", sub, deny, "../ok.scor", "scorium::eval::include_path_denied"},
-		{"parent allowed by opt-in", sub, allow, "../ok.scor", ""},
+		{"parent out of the root denied with opt-in", sub, allow, "../ok.scor", "scorium::eval::include_path_denied"},
+		{"parent inside the root allowed by opt-in", root, allow, "sub/../ok.scor", ""},
 		{"absolute denied by default", root, deny, abs, "scorium::eval::include_path_denied"},
 		{"absolute denied with opt-in", root, allow, abs, "scorium::eval::include_path_denied"},
 		{"symlink escape denied by default", root, deny, "escape.scor", "scorium::eval::include_path_denied"},
@@ -118,7 +119,7 @@ func TestIncludeContainment(t *testing.T) {
 		{"symlinked dir escape denied with opt-in", root, allow, "outdir/secret.scor", "scorium::eval::include_path_denied"},
 		{"parent then symlink escape denied", sub, allow, "../escape.scor", "scorium::eval::include_path_denied"},
 		{"parent-level symlink escape denied", root, allow, "../up-escape.scor", "scorium::eval::include_path_denied"},
-		{"parent opt-in widens the root to the named ancestor", root, allow, "../outside/secret.scor", ""},
+		{"parent opt-in does not widen the root", root, allow, "../outside/secret.scor", "scorium::eval::include_path_denied"},
 		{"missing file is include_io", root, deny, "missing.scor", "scorium::eval::include_io"},
 		{"missing behind escaping dir denied", root, deny, "outdir/missing.scor", "scorium::eval::include_path_denied"},
 		{"dangling symlink is include_io", root, deny, "dangling.scor", "scorium::eval::include_io"},
@@ -146,5 +147,42 @@ func TestIncludeWithFilesystemRootBaseDir(t *testing.T) {
 	}
 	if leafValue(t, entries, "ok").Int != 1 {
 		t.Fatal("ok != 1")
+	}
+}
+
+// The allowed root is the top-level BaseDir for the whole evaluation:
+// an included file resolves paths from its own directory, but with the
+// traversal opt-in its `..` may only move around inside that root.
+func TestIncludeRootIsFixedForNestedIncludes(t *testing.T) {
+	root, _ := includeTree(t)
+	writeFile(t, filepath.Join(root, "sub", "up.scor"), "include \"../ok.scor\"\n")
+	writeFile(t, filepath.Join(root, "sub", "out.scor"), "include \"../../outside/secret.scor\"\n")
+	writeFile(t, filepath.Join(root, "sub", "link.scor"), "include \"../escape.scor\"\n")
+	allow := &scorium.IncludePolicy{Enabled: true, AllowParentTraversal: true}
+
+	entries, code := evalCode(t, "include \"sub/up.scor\"\n", scorium.EvalOptions{BaseDir: root, IncludePolicy: allow})
+	if code != "" || leafValue(t, entries, "ok").Int != 1 {
+		t.Fatalf("sub/up.scor -> ../ok.scor: code %q", code)
+	}
+	if _, code := evalCode(t, "include \"sub/up.scor\"\n", scorium.EvalOptions{BaseDir: root}); code != "scorium::eval::include_path_denied" {
+		t.Fatalf("nested .. without the opt-in: got %q", code)
+	}
+	for _, path := range []string{"sub/out.scor", "sub/link.scor"} {
+		if _, code := evalCode(t, "include \""+path+"\"\n", scorium.EvalOptions{BaseDir: root, IncludePolicy: allow}); code != "scorium::eval::include_path_denied" {
+			t.Errorf("%s: got %q, want include_path_denied", path, code)
+		}
+	}
+	// Missing directories inside the root are an io error, not a denial.
+	if _, code := evalCode(t, "include \"nope/missing.scor\"\n", scorium.EvalOptions{BaseDir: root}); code != "scorium::eval::include_io" {
+		t.Errorf("nope/missing.scor: got %q", code)
+	}
+	// Containment compares whole components: root2 is not inside root.
+	sibling := root + "2"
+	if err := os.MkdirAll(sibling, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(sibling, "s.scor"), "s = 1\n")
+	if _, code := evalCode(t, "include \"../root2/s.scor\"\n", scorium.EvalOptions{BaseDir: root, IncludePolicy: allow}); code != "scorium::eval::include_path_denied" {
+		t.Errorf("../root2: got %q", code)
 	}
 }
