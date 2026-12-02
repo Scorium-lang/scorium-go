@@ -46,3 +46,21 @@ func TestFormatNestedUnaryAndComparisons(t *testing.T) {
 	assertFormats(t, "u = (a - b) - c\n", "u = a - b - c\n")
 	assertFormats(t, "u = a - (b - c)\n", "u = a - (b - c)\n")
 }
+
+// Comments inside an expression used to be a parse error ("expected a
+// value, found comment"). They are accepted and dropped by fmt (spec §4).
+func TestCommentsInsideExpressions(t *testing.T) {
+	src := "x = 1 + --[[ c ]] 2\ny = [1, -- c\n2]\nfn f(a, b) {\n    return a + b\n}\nz = f(--[[ a ]] 1, 2 --[[ b ]])\nw = (--[[ p ]] 3) # trailing\n"
+	if v := evalLeaf(t, src, "x"); v.Int != 3 {
+		t.Fatalf("x = %+v", v)
+	}
+	if v := evalLeaf(t, src, "y"); len(v.List) != 2 || v.List[1].Int != 2 {
+		t.Fatalf("y = %+v", v)
+	}
+	assertFormats(t, src, "x = 1 + 2\ny = [1, 2]\nfn f(a, b) {\n    return a + b\n}\nz = f(1, 2)\nw = 3 # trailing\n")
+	// `#` after a value is a comment, not a colour.
+	assertFormats(t, "x = 1 #ffffff\n", "x = 1 # ffffff\n")
+	if v := evalLeaf(t, "x = 1 #ffffff\n", "x"); v.Kind != scorium.VInt || v.Int != 1 {
+		t.Fatalf("x = %+v", v)
+	}
+}

@@ -49,6 +49,9 @@ type parser struct {
 	i        int
 	depth    int
 	maxDepth int
+	// exprDepth > 0 while parsing an expression: comments there are
+	// skipped (and dropped by the formatter, scorium-spec §4).
+	exprDepth int
 }
 
 func newParser(tokens []Token, source *SourceFile) *parser {
@@ -92,8 +95,28 @@ func (p *parser) rejectDollarBare(expr Expr, at Token) error {
 	return nil
 }
 
-func (p *parser) peek() Token    { return p.tokens[p.i] }
-func (p *parser) advance() Token { t := p.tokens[p.i]; p.i++; return t }
+// nextIndex is the index of the next significant token: inside an
+// expression, comment tokens are skipped. It never moves p.i, so a
+// comment after a finished expression stays for the item's trailing
+// trivia.
+func (p *parser) nextIndex() int {
+	i := p.i
+	if p.exprDepth > 0 {
+		for p.tokens[i].Kind == TokComment {
+			i++
+		}
+	}
+	return i
+}
+
+func (p *parser) peek() Token { return p.tokens[p.nextIndex()] }
+
+func (p *parser) advance() Token {
+	p.i = p.nextIndex()
+	t := p.tokens[p.i]
+	p.i++
+	return t
+}
 
 func (p *parser) expect(kind TokenKind) (Token, error) {
 	tok := p.peek()
@@ -530,6 +553,8 @@ func (p *parser) parseFnDef() (Item, error) {
 // parseCallArgs assumes lparen is the next token (the callee has already
 // been parsed).
 func (p *parser) parseCallArgs(callee Expr) (Expr, error) {
+	p.exprDepth++
+	defer func() { p.exprDepth-- }()
 	open, err := p.expect(TokLParen)
 	if err != nil {
 		return nil, err
@@ -590,7 +615,11 @@ func (p *parser) parseHeader() (HeaderValue, error) {
 		"expected a node header (a bare word or a quoted string) or `{`, found "+tokenKindName(tok.Kind)+" ("+strconv.Quote(tok.Text)+") at offset "+strconv.Itoa(tok.Pos), tok)
 }
 
-func (p *parser) parseExpr() (Expr, error) { return p.parseOr() }
+func (p *parser) parseExpr() (Expr, error) {
+	p.exprDepth++
+	defer func() { p.exprDepth-- }()
+	return p.parseOr()
+}
 
 func (p *parser) parseOr() (Expr, error) {
 	left, err := p.parseAnd()
@@ -821,8 +850,8 @@ func (p *parser) parseAtom() (Expr, error) {
 		return inner, nil
 	case TokAt:
 		nextText := ""
-		if p.i+1 < len(p.tokens) {
-			nextText = p.tokens[p.i+1].Text
+		if at := p.nextIndex(); at+1 < len(p.tokens) {
+			nextText = p.tokens[at+1].Text
 		}
 		return nil, p.fail("scorium::parse::at_in_expression",
 			"`@"+nextText+"` only defines a variable on its own line; in an expression use the plain name", tok)

@@ -66,6 +66,8 @@ versions.
   otherwise it emits a leaf (`service { port = port }` now emits `port`
   even when an outer local is called `port`). Parameters and loop
   variables are still never reassigned.
+- Comments inside an expression (`x = 1 + --[[ c ]] 2`, `[1, -- c` across
+  lines) are accepted and dropped by `fmt` instead of failing to parse.
 
 ## [0.1.0] - 2026-08-31
 
