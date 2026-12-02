@@ -5,7 +5,17 @@ import "strconv"
 // ParseOptions configures Parse.
 type ParseOptions struct {
 	SourceName string
+	// MaxNestingDepth caps how deeply parentheses, lists, call arguments,
+	// node and control-flow bodies, and unary operator chains may nest,
+	// combined (scorium-spec §1). Exceeding it raises
+	// scorium::parse::nesting_too_deep instead of overflowing the host
+	// stack. 0 means DefaultMaxNestingDepth.
+	MaxNestingDepth int
 }
+
+// DefaultMaxNestingDepth is the nesting limit Parse applies when
+// ParseOptions.MaxNestingDepth is 0.
+const DefaultMaxNestingDepth = 256
 
 // Parse lexes and parses src into a Document, or returns the first
 // lex/parse error encountered.
@@ -19,7 +29,12 @@ func Parse(src string, options ParseOptions) (*Document, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newParser(tokens, source).parseDocument()
+	p := newParser(tokens, source)
+	p.maxDepth = options.MaxNestingDepth
+	if p.maxDepth <= 0 {
+		p.maxDepth = DefaultMaxNestingDepth
+	}
+	return p.parseDocument()
 }
 
 var cmpOps = map[TokenKind]BinOp{
@@ -29,14 +44,30 @@ var addOps = map[TokenKind]BinOp{TokPlus: BinAdd, TokMinus: BinSub}
 var mulOps = map[TokenKind]BinOp{TokStar: BinMul, TokSlash: BinDiv, TokPercent: BinMod}
 
 type parser struct {
-	tokens []Token
-	source *SourceFile
-	i      int
+	tokens   []Token
+	source   *SourceFile
+	i        int
+	depth    int
+	maxDepth int
 }
 
 func newParser(tokens []Token, source *SourceFile) *parser {
-	return &parser{tokens: tokens, source: source}
+	return &parser{tokens: tokens, source: source, maxDepth: DefaultMaxNestingDepth}
 }
+
+// enter records one more level of nesting at tok, failing once the
+// combined depth passes maxDepth. Every successful enter is paired with a
+// leave; on error the parse is abandoned, so the counter no longer matters.
+func (p *parser) enter(tok Token) error {
+	p.depth++
+	if p.depth > p.maxDepth {
+		return p.fail("scorium::parse::nesting_too_deep",
+			"nesting is deeper than the limit of "+strconv.Itoa(p.maxDepth)+" levels", tok)
+	}
+	return nil
+}
+
+func (p *parser) leave() { p.depth-- }
 
 func (p *parser) fail(code, message string, tok Token) error {
 	end := tok.Pos + 1
@@ -111,7 +142,11 @@ func containsKind(stops []TokenKind, k TokenKind) bool {
 // token (e.g. just before `end`) -- not attached anywhere in this AST, a
 // minor known gap (no fixture exercises it, matches scorium-js).
 func (p *parser) parseBodyUntil(stops []TokenKind) ([]Item, error) {
+	if err := p.enter(p.peek()); err != nil {
+		return nil, err
+	}
 	items, _, err := p.parseItemsAndTrailing(stops)
+	p.leave()
 	return items, err
 }
 
@@ -495,9 +530,14 @@ func (p *parser) parseFnDef() (Item, error) {
 // parseCallArgs assumes lparen is the next token (the callee has already
 // been parsed).
 func (p *parser) parseCallArgs(callee Expr) (Expr, error) {
-	if _, err := p.expect(TokLParen); err != nil {
+	open, err := p.expect(TokLParen)
+	if err != nil {
 		return nil, err
 	}
+	if err := p.enter(open); err != nil {
+		return nil, err
+	}
+	defer p.leave()
 	var args []Expr
 	if p.peek().Kind != TokRParen {
 		a, err := p.parseExpr()
@@ -653,6 +693,10 @@ func (p *parser) parseMul() (Expr, error) {
 func (p *parser) parseUnary() (Expr, error) {
 	if p.peek().Kind == TokMinus {
 		opTok := p.advance()
+		if err := p.enter(opTok); err != nil {
+			return nil, err
+		}
+		defer p.leave()
 		operand, err := p.parseUnary()
 		if err != nil {
 			return nil, err
@@ -664,6 +708,10 @@ func (p *parser) parseUnary() (Expr, error) {
 	}
 	if p.peek().Kind == TokNot {
 		opTok := p.advance()
+		if err := p.enter(opTok); err != nil {
+			return nil, err
+		}
+		defer p.leave()
 		operand, err := p.parseUnary()
 		if err != nil {
 			return nil, err
@@ -739,6 +787,10 @@ func (p *parser) parseAtom() (Expr, error) {
 		return p.parseList()
 	case TokLParen:
 		p.advance()
+		if err := p.enter(tok); err != nil {
+			return nil, err
+		}
+		defer p.leave()
 		inner, err := p.parseExpr()
 		if err != nil {
 			return nil, err
@@ -760,9 +812,14 @@ func (p *parser) parseAtom() (Expr, error) {
 }
 
 func (p *parser) parseList() (Expr, error) {
-	if _, err := p.expect(TokLBracket); err != nil {
+	open, err := p.expect(TokLBracket)
+	if err != nil {
 		return nil, err
 	}
+	if err := p.enter(open); err != nil {
+		return nil, err
+	}
+	defer p.leave()
 	var items []Expr
 	if p.peek().Kind != TokRBracket {
 		item, err := p.parseExpr()

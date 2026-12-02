@@ -14,6 +14,11 @@ versions.
 - `include` works again when the base directory is relative (`scorium eval
   main.scor`, `LoadFile("main.scor")`): the base is made absolute before
   the containment check instead of denying every include.
+- Deeply nested input (parentheses, lists, calls, unary chains, node and
+  control-flow bodies) no longer crashes the process with a fatal stack
+  overflow. Parsing stops at 256 combined levels with the new
+  `scorium::parse::nesting_too_deep` diagnostic
+  (`ParseOptions.MaxNestingDepth` changes the limit).
 
 ## [0.1.0] - 2026-08-31
 

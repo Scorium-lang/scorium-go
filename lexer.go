@@ -160,7 +160,13 @@ func (l *Lexer) next() (Token, error) {
 		l.pendingScriptBody = false
 		return l.lexScriptBody()
 	}
+	// Newlines inside brackets are insignificant; skip them in a loop (a
+	// recursive call per newline would grow the stack with the input).
 	l.skipTrivia()
+	for l.bracketDepth > 0 && l.at(l.pos) == '\n' {
+		l.pos++
+		l.skipTrivia()
+	}
 	start := l.pos
 	if l.pos >= len(l.src) {
 		return l.push(TokEOF, start, Token{}), nil
@@ -170,9 +176,6 @@ func (l *Lexer) next() (Token, error) {
 
 	if ch == '\n' {
 		l.pos++
-		if l.bracketDepth > 0 {
-			return l.next()
-		}
 		return l.push(TokNewline, start, Token{}), nil
 	}
 	// Comments must be checked before `#` (color) and `-` (minus) so a
