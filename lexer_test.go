@@ -93,3 +93,19 @@ func TestUnterminatedScriptBodyIsUnexpectedEOF(t *testing.T) {
 		}
 	}
 }
+
+// `.5` used to be rejected as a stray `.`.
+func TestLeadingDotFloat(t *testing.T) {
+	if v := evalLeaf(t, "x = .5\n", "x"); v.Kind != scorium.VFloat || v.Float != 0.5 {
+		t.Fatalf(".5 = %+v", v)
+	}
+	if v := evalLeaf(t, "x = .5s\n", "x"); v.Kind != scorium.VDuration || v.DurationAmount != 0.5 || v.DurationUnit != "s" {
+		t.Fatalf(".5s = %+v", v)
+	}
+	if v := evalLeaf(t, "x = [.25, -.5]\n", "x"); v.List[0].Float != 0.25 || v.List[1].Float != -0.5 {
+		t.Fatalf("list = %+v", v)
+	}
+	if v := evalLeaf(t, "@c = #808080\nx = c.darken(.5)\n", "x"); v.R != 64 {
+		t.Fatalf("darken(.5) = %+v", v)
+	}
+}

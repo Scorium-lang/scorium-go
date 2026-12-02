@@ -35,6 +35,8 @@ versions.
   body early: the body is scanned with the spec's rules (short strings,
   long strings, line and long comments are skipped). Running a script
   still raises `scorium::eval::script_error`.
+- `.5` lexes as `Float(0.5)` and `.5s` as a duration (spec §1), instead of
+  failing on a stray `.`.
 
 ## [0.1.0] - 2026-08-31
 

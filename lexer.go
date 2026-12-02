@@ -259,6 +259,9 @@ func (l *Lexer) next() (Token, error) {
 		l.pos++
 		return l.push(TokComma, start, Token{}), nil
 	}
+	if ch == '.' && isDigitByte(l.at(start+1)) {
+		return l.lexNumber(start) // `.5` is Float(0.5), `.5s` a duration
+	}
 	if ch == '.' {
 		l.pos++
 		return l.push(TokDot, start, Token{}), nil
@@ -273,7 +276,7 @@ func (l *Lexer) next() (Token, error) {
 	if ch == '#' && l.expectValue {
 		return l.lexColor(start)
 	}
-	if isDigitByte(ch) || (ch == '.' && isDigitByte(l.at(start+1))) {
+	if isDigitByte(ch) {
 		return l.lexNumber(start)
 	}
 	if l.expectValue && (isIdentStartByte(ch) || (ch == '$' && isIdentStartByte(l.at(start+1)))) {
@@ -517,7 +520,7 @@ func (l *Lexer) lexNumber(start int) (Token, error) {
 		l.pos++
 	}
 	isFloat := false
-	if l.at(l.pos) == '.' && isDigitByte(l.at(l.pos+1)) {
+	if l.at(l.pos) == '.' && isDigitByte(l.at(l.pos+1)) && l.pos+1 < len(l.src) {
 		isFloat = true
 		l.pos++
 		for l.pos < len(l.src) && isDigitByte(l.src[l.pos]) {
