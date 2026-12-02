@@ -22,6 +22,11 @@ versions.
 - A host that raises `MaxFunctionCallDepth` far past what the Go stack can
   hold now gets `scorium::eval::call_depth_exceeded` from deep recursion
   instead of a fatal stack overflow.
+- `AllowParentTraversal` no longer switches off every containment check:
+  absolute include paths and symlink escapes stay denied with it, and the
+  root widens only to the ancestor the path's own `..` components name.
+  A `BaseDir` of `/` no longer denies every include, and a target that
+  cannot be canonicalized is denied instead of read unchecked.
 
 ## [0.1.0] - 2026-08-31
 

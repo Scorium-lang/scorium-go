@@ -50,13 +50,18 @@ Default policy (`IncludePolicy` in `scorium-go`):
 
 Containment is enforced on the **canonical, symlink-resolved** path, not
 just a textual prefix check -- a purely relative path can still escape
-`BaseDir` through a symlink, so `checkIncludePath` canonicalizes both the
-include root and the resolved target (via `filepath.EvalSymlinks`) and
-requires the target stay under the canonical root. If canonicalization
-itself fails (the target doesn't exist yet, a dangling symlink, ...),
-the containment check is skipped and the subsequent read fails with
-`scorium::eval::include_io` instead -- matching `scorium-rust`'s own
-fallback.
+`BaseDir` through a symlink, so `checkIncludePath` makes `BaseDir`
+absolute, canonicalizes both the include root and the resolved target
+(via `filepath.EvalSymlinks`), and requires the target to stay under the
+canonical root. The file that passed the check is the file that is read.
+
+- With `AllowParentTraversal`, the root widens only to the highest
+  directory the path's own `..` components name (`../shared/x.scor` from
+  `/cfg/app` may read anything under `/cfg`). A symlink never widens it.
+- Canonicalization failure denies the include (fail closed). The one
+  exception is a missing file whose nearest existing ancestor is inside
+  the root: that reports `scorium::eval::include_io`.
+- A `BaseDir` of `/` works: everything below it is inside the root.
 
 ## The host's own responsibility
 

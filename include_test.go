@@ -2,7 +2,9 @@ package scorium_test
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	scorium "github.com/Scorium-lang/scorium-go"
@@ -58,5 +60,91 @@ func TestIncludeWithRelativeBaseDir(t *testing.T) {
 	}
 	if leafValue(t, loaded.Entries, "child").Int != 2 {
 		t.Fatal("LoadFile: child != 2")
+	}
+}
+
+// includeTree builds root/{sub/,ok.scor,sub/inner.scor} plus an outside
+// directory with secret.scor, and symlinks that escape the root.
+func includeTree(t *testing.T) (root, outside string) {
+	t.Helper()
+	top := t.TempDir()
+	root = filepath.Join(top, "root")
+	outside = filepath.Join(top, "outside")
+	for _, dir := range []string{root, filepath.Join(root, "sub"), outside} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(t, filepath.Join(root, "ok.scor"), "ok = 1\n")
+	writeFile(t, filepath.Join(root, "sub", "inner.scor"), "inner = 2\n")
+	writeFile(t, filepath.Join(outside, "secret.scor"), "secret = 3\n")
+	symlink(t, filepath.Join(outside, "secret.scor"), filepath.Join(root, "escape.scor"))
+	symlink(t, outside, filepath.Join(root, "outdir"))
+	far := t.TempDir()
+	writeFile(t, filepath.Join(far, "far.scor"), "far = 4\n")
+	symlink(t, filepath.Join(far, "far.scor"), filepath.Join(top, "up-escape.scor"))
+	symlink(t, filepath.Join(root, "nowhere.scor"), filepath.Join(root, "dangling.scor"))
+	return root, outside
+}
+
+func symlink(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+}
+
+func TestIncludeContainment(t *testing.T) {
+	root, outside := includeTree(t)
+	sub := filepath.Join(root, "sub")
+	deny := &scorium.IncludePolicy{Enabled: true, AllowParentTraversal: false}
+	allow := &scorium.IncludePolicy{Enabled: true, AllowParentTraversal: true}
+	abs := filepath.Join(outside, "secret.scor")
+	cases := []struct {
+		name   string
+		base   string
+		policy *scorium.IncludePolicy
+		path   string
+		want   string
+	}{
+		{"plain", root, deny, "ok.scor", ""},
+		{"nested dir", root, deny, "sub/inner.scor", ""},
+		{"parent denied by default", sub, deny, "../ok.scor", "scorium::eval::include_path_denied"},
+		{"parent allowed by opt-in", sub, allow, "../ok.scor", ""},
+		{"absolute denied by default", root, deny, abs, "scorium::eval::include_path_denied"},
+		{"absolute denied with opt-in", root, allow, abs, "scorium::eval::include_path_denied"},
+		{"symlink escape denied by default", root, deny, "escape.scor", "scorium::eval::include_path_denied"},
+		{"symlink escape denied with opt-in", root, allow, "escape.scor", "scorium::eval::include_path_denied"},
+		{"symlinked dir escape denied with opt-in", root, allow, "outdir/secret.scor", "scorium::eval::include_path_denied"},
+		{"parent then symlink escape denied", sub, allow, "../escape.scor", "scorium::eval::include_path_denied"},
+		{"parent-level symlink escape denied", root, allow, "../up-escape.scor", "scorium::eval::include_path_denied"},
+		{"parent opt-in widens the root to the named ancestor", root, allow, "../outside/secret.scor", ""},
+		{"missing file is include_io", root, deny, "missing.scor", "scorium::eval::include_io"},
+		{"missing behind escaping dir denied", root, deny, "outdir/missing.scor", "scorium::eval::include_path_denied"},
+		{"dangling symlink is include_io", root, deny, "dangling.scor", "scorium::eval::include_io"},
+		{"missing base dir denied", filepath.Join(root, "no-such-dir"), deny, "ok.scor", "scorium::eval::include_path_denied"},
+	}
+	for _, tc := range cases {
+		_, code := evalCode(t, "include \""+filepath.ToSlash(tc.path)+"\"\n", scorium.EvalOptions{BaseDir: tc.base, IncludePolicy: tc.policy})
+		if code != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, code, tc.want)
+		}
+	}
+}
+
+// A root of "/" must contain everything below it.
+func TestIncludeWithFilesystemRootBaseDir(t *testing.T) {
+	root, _ := includeTree(t)
+	canonical, err := filepath.EvalSymlinks(filepath.Join(root, "ok.scor"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel := strings.TrimPrefix(filepath.ToSlash(canonical), "/")
+	entries, code := evalCode(t, "include \""+rel+"\"\n", scorium.EvalOptions{BaseDir: "/"})
+	if code != "" {
+		t.Fatalf("unexpected %s", code)
+	}
+	if leafValue(t, entries, "ok").Int != 1 {
+		t.Fatal("ok != 1")
 	}
 }

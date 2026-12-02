@@ -1,7 +1,9 @@
 package scorium
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -559,45 +561,122 @@ func execCallStmt(expr Expr, span Span, ctx *evalCtx) error {
 	return err
 }
 
-// checkIncludePath enforces path containment (scorium-spec §6): reject a
-// textual `..`/absolute path outright, then -- independently, since a
-// purely relative path can still escape through a symlink -- canonicalize
-// both the include root and the resolved target and require containment.
-// If either canonicalization fails (e.g. the target doesn't exist yet),
-// skip the containment check and let the later read fail with
-// include_io instead -- matches scorium-rust's own fallback exactly.
-func checkIncludePath(pathStr string, ctx *evalCtx) (string, error) {
+// includeTarget is a filesystem include that passed the path policy.
+// Name is the lexical path used for diagnostics; Canonical is the
+// symlink-free path that is actually read (so the file checked is the
+// file opened) and used for cycle detection. Missing is set when the
+// target does not exist inside the root: the caller reports include_io.
+type includeTarget struct {
+	Name      string
+	Canonical string
+	Missing   bool
+}
+
+// checkIncludePath enforces path containment (scorium-spec §6):
+//
+//  1. An absolute path is always denied. A textual `..` component is
+//     denied unless the host opted into AllowParentTraversal.
+//  2. The base dir is made absolute and canonicalized; failure denies.
+//  3. The target is canonicalized and must lie inside the root: the
+//     canonical base, or, with AllowParentTraversal, the highest ancestor
+//     the path's own `..` components climb to. A symlink can never widen
+//     the root, so symlink escapes stay denied under either policy.
+//  4. A target that cannot be canonicalized is denied (fail closed),
+//     except a plain missing file whose nearest existing ancestor is
+//     inside the root, which reports include_io.
+func checkIncludePath(pathStr string, ctx *evalCtx) (includeTarget, error) {
 	if !ctx.includePolicy.Enabled {
-		return "", newBareError("scorium::eval::includes_disabled", "`include` is disabled by the host application")
+		return includeTarget{}, newBareError("scorium::eval::includes_disabled", "`include` is disabled by the host application")
 	}
-	if !ctx.includePolicy.AllowParentTraversal && (filepath.IsAbs(pathStr) || hasParentTraversalComponent(pathStr)) {
-		return "", newBareError("scorium::eval::include_path_denied", "include path `"+pathStr+"` is not allowed by the host's path policy")
+	denied := func(reason string) error {
+		return newBareError("scorium::eval::include_path_denied", "include path `"+pathStr+"` "+reason)
+	}
+	if isAbsoluteIncludePath(pathStr) {
+		return includeTarget{}, denied("is absolute; includes must be relative to the including file")
+	}
+	if !ctx.includePolicy.AllowParentTraversal && hasParentTraversalComponent(pathStr) {
+		return includeTarget{}, denied("is not allowed by the host's path policy")
 	}
 	// A relative base dir ("" or "." from filepath.Dir("main.scor")) would
 	// canonicalize to a relative path that never prefixes the canonical
 	// target, denying every include. Make it absolute first.
-	if abs, err := filepath.Abs(ctx.baseDir); err == nil {
-		ctx.baseDir = abs
+	absBase, err := filepath.Abs(ctx.baseDir)
+	if err != nil {
+		return includeTarget{}, denied("cannot be checked: the include root is unavailable")
 	}
-	resolved := resolvePath(ctx.baseDir, pathStr)
-	if !ctx.includePolicy.AllowParentTraversal {
-		canonicalBase, baseErr := filepath.EvalSymlinks(ctx.baseDir)
-		canonicalTarget, targetErr := filepath.EvalSymlinks(resolved)
-		if baseErr == nil && targetErr == nil {
-			if canonicalTarget != canonicalBase && !strings.HasPrefix(canonicalTarget, canonicalBase+string(filepath.Separator)) {
-				return "", newBareError("scorium::eval::include_path_denied", "include path `"+pathStr+"` escapes the include root")
+	canonicalBase, err := filepath.EvalSymlinks(absBase)
+	if err != nil {
+		return includeTarget{}, denied("cannot be checked: the include root is unavailable")
+	}
+	root := canonicalBase
+	if ctx.includePolicy.AllowParentTraversal {
+		root = highestAncestor(canonicalBase, pathStr)
+	}
+	resolved := filepath.Join(canonicalBase, pathStr)
+	canonicalTarget, err := filepath.EvalSymlinks(resolved)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			if ancestor, ok := nearestExistingAncestor(resolved); ok && pathWithin(ancestor, root) {
+				return includeTarget{Name: resolved, Canonical: resolved, Missing: true}, nil
 			}
 		}
-		// realpath failed (target doesn't exist yet, dangling symlink, ...) -- fall through to the read, which will raise include_io.
+		return includeTarget{}, denied("cannot be resolved inside the include root")
 	}
-	return resolved, nil
+	if !pathWithin(canonicalTarget, root) {
+		return includeTarget{}, denied("escapes the include root")
+	}
+	return includeTarget{Name: resolved, Canonical: canonicalTarget}, nil
 }
 
-func resolvePath(baseDir, p string) string {
-	if filepath.IsAbs(p) {
-		return filepath.Clean(p)
+func isAbsoluteIncludePath(p string) bool {
+	return filepath.IsAbs(p) || filepath.VolumeName(p) != "" || strings.HasPrefix(p, "/") || strings.HasPrefix(p, "\\")
+}
+
+// highestAncestor walks pathStr's components lexically from base and
+// returns the highest directory reached: the root that the path's own
+// `..` components explicitly name.
+func highestAncestor(base, pathStr string) string {
+	current, highest := base, base
+	for _, part := range strings.FieldsFunc(pathStr, func(r rune) bool { return r == '/' || r == '\\' }) {
+		switch part {
+		case ".":
+		case "..":
+			current = filepath.Dir(current)
+			if len(current) < len(highest) {
+				highest = current
+			}
+		default:
+			current = filepath.Join(current, part)
+		}
 	}
-	return filepath.Clean(filepath.Join(baseDir, p))
+	return highest
+}
+
+// nearestExistingAncestor canonicalizes the closest ancestor of p that
+// exists.
+func nearestExistingAncestor(p string) (string, bool) {
+	for dir := filepath.Dir(p); ; dir = filepath.Dir(dir) {
+		if canonical, err := filepath.EvalSymlinks(dir); err == nil {
+			return canonical, true
+		}
+		if parent := filepath.Dir(dir); parent == dir {
+			return "", false
+		}
+	}
+}
+
+// pathWithin reports whether target is root or inside it. Both must be
+// canonical. A root that already ends in a separator (`/`, `C:\`) is
+// used as the prefix as is.
+func pathWithin(target, root string) bool {
+	if target == root {
+		return true
+	}
+	prefix := root
+	if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+		prefix += string(filepath.Separator)
+	}
+	return strings.HasPrefix(target, prefix)
 }
 
 func hasParentTraversalComponent(p string) bool {
@@ -647,37 +726,36 @@ func execInclude(pathStr string, ctx *evalCtx, span Span) (flow, error) {
 	if ctx.includeResolver != nil {
 		return execIncludeViaResolver(ctx.includeResolver, pathStr, ctx, span)
 	}
-	resolved, err := checkIncludePath(pathStr, ctx)
+	target, err := checkIncludePath(pathStr, ctx)
 	if err != nil {
 		return flow{}, err
 	}
-	canonical, err := filepath.EvalSymlinks(resolved)
-	if err != nil {
-		canonical = resolved
+	if target.Missing {
+		return flow{}, newBareError("scorium::eval::include_io", "failed to read include `"+pathStr+"`: no such file")
 	}
 	for _, c := range ctx.includeStack {
-		if c == canonical {
-			chain := strings.Join(append(append([]string{}, ctx.includeStack...), canonical), " -> ")
+		if c == target.Canonical {
+			chain := strings.Join(append(append([]string{}, ctx.includeStack...), target.Canonical), " -> ")
 			return flow{}, newBareError("scorium::eval::include_cycle", "include cycle detected: "+chain)
 		}
 	}
-	content, err := os.ReadFile(resolved)
+	content, err := os.ReadFile(target.Canonical)
 	if err != nil {
 		return flow{}, newBareError("scorium::eval::include_io", "failed to read include `"+pathStr+"`: "+err.Error())
 	}
-	includedDoc, err := Parse(string(content), ParseOptions{SourceName: resolved})
+	includedDoc, err := Parse(string(content), ParseOptions{SourceName: target.Name})
 	if err != nil {
 		return flow{}, newBareError("scorium::eval::include_parse", "include `"+pathStr+"` failed to parse: "+err.Error())
 	}
 	*ctx.sink = append(*ctx.sink, &IncludeEntry{Path: pathStr, Span: span})
 	includedSource := includedDoc.Source
 	if includedSource == nil {
-		includedSource = &SourceFile{Name: resolved, Text: string(content)}
+		includedSource = &SourceFile{Name: target.Name, Text: string(content)}
 	}
 	childCtx := *ctx
 	childCtx.source = includedSource
-	childCtx.baseDir = filepath.Dir(resolved)
-	childCtx.includeStack = append(append([]string{}, ctx.includeStack...), canonical)
+	childCtx.baseDir = filepath.Dir(target.Name)
+	childCtx.includeStack = append(append([]string{}, ctx.includeStack...), target.Canonical)
 	// Shares sink/variables/functions by reference and propagates
 	// `return` through an include reached from a Scorium function.
 	return evalItems(includedDoc.Items, &childCtx)
