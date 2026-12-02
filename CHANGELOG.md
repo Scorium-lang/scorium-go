@@ -53,6 +53,9 @@ versions.
 - `eval --json` and `parse --json` print exactly one JSON value on stdout
   even when they fail: the `check --json` result shape with `ok: false`
   and the diagnostic. JSON output no longer escapes `<`, `>` and `&`.
+- `fmt` keeps the meaning of nested unary operators and chained
+  comparisons: `- -1` formats as `-(-1)` (it was `--1`, a comment), `not
+  not x` as `not (not x)`, and `(1 == 1) == true` keeps its parentheses.
 
 ## [0.1.0] - 2026-08-31
 

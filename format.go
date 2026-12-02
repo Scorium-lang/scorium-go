@@ -260,10 +260,20 @@ func (p *printer) printExprPrec(expr Expr, minPrec int) {
 		} else {
 			p.out.WriteString("not ")
 		}
-		p.printExprPrec(e.Operand, precUnary)
+		// A unary operand that is itself unary is parenthesized: `- -1`
+		// printed as `--1` would start a comment, and `not (not x)` reads
+		// better than `not not x`.
+		p.printExprPrec(e.Operand, precUnary+1)
 	case BinaryExpr:
 		opPrec := binOpPrecedence[e.Op]
-		p.printExprPrec(e.Left, opPrec)
+		leftPrec := opPrec
+		if opPrec == precCompare {
+			// Comparisons are non-associative (`1 < 2 < 3` does not
+			// parse), so a comparison operand on either side keeps its
+			// parentheses: `(1 == 1) == true`.
+			leftPrec = opPrec + 1
+		}
+		p.printExprPrec(e.Left, leftPrec)
 		p.out.WriteString(" " + binOpSymbol[e.Op] + " ")
 		// Left-associative: the right operand needs strictly higher
 		// precedence to preserve an explicitly grouped right-associated
