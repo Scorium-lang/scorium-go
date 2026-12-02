@@ -75,12 +75,15 @@ func (p *printer) indent(depth int) {
 }
 
 func (p *printer) printItems(items []Item, depth int) {
-	for _, item := range items {
+	for i, item := range items {
 		trivia := item.ItemTrivia()
 		if trivia == nil {
 			trivia = emptyTrivia
 		}
-		if trivia.BlankLineBefore {
+		// A blank line is kept between items, never before the first one
+		// of a block or document (scorium-spec §4): `n {\n\n x = 1` loses
+		// it, and "\n\nx = 1" formats the same on every run.
+		if trivia.BlankLineBefore && i > 0 {
 			p.out.WriteString("\n")
 		}
 		p.printComments(trivia.Leading, depth)
@@ -91,6 +94,13 @@ func (p *printer) printItems(items []Item, depth int) {
 		}
 		p.out.WriteString("\n")
 	}
+}
+
+// printBody prints a block's items and then the comments that sat right
+// before its closing `}`/`end`/next branch.
+func (p *printer) printBody(items []Item, trailing []Comment, depth int) {
+	p.printItems(items, depth)
+	p.printComments(trailing, depth)
 }
 
 func (p *printer) printComments(comments []Comment, depth int) {
@@ -113,7 +123,7 @@ func (p *printer) printItemKind(item Item, depth int) {
 			p.printHeader(*it.Header)
 		}
 		p.out.WriteString(" {\n")
-		p.printItems(it.Body, depth+1)
+		p.printBody(it.Body, it.BodyTrailing, depth+1)
 		p.indent(depth)
 		p.out.WriteString("}")
 	case *VarDef:
@@ -126,18 +136,18 @@ func (p *printer) printItemKind(item Item, depth int) {
 		p.out.WriteString("if ")
 		p.printExprPrec(it.Cond, 0)
 		p.out.WriteString(" then\n")
-		p.printItems(it.ThenBody, depth+1)
+		p.printBody(it.ThenBody, it.ThenTrailing, depth+1)
 		for _, elif := range it.Elifs {
 			p.indent(depth)
 			p.out.WriteString("elseif ")
 			p.printExprPrec(elif.Cond, 0)
 			p.out.WriteString(" then\n")
-			p.printItems(elif.Body, depth+1)
+			p.printBody(elif.Body, elif.BodyTrailing, depth+1)
 		}
 		if it.HasElse {
 			p.indent(depth)
 			p.out.WriteString("else\n")
-			p.printItems(it.ElseBody, depth+1)
+			p.printBody(it.ElseBody, it.ElseTrailing, depth+1)
 		}
 		p.indent(depth)
 		p.out.WriteString("end")
@@ -151,14 +161,14 @@ func (p *printer) printItemKind(item Item, depth int) {
 			p.printExprPrec(it.Step, 0)
 		}
 		p.out.WriteString(" do\n")
-		p.printItems(it.Body, depth+1)
+		p.printBody(it.Body, it.BodyTrailing, depth+1)
 		p.indent(depth)
 		p.out.WriteString("end")
 	case *WhileStmt:
 		p.out.WriteString("while ")
 		p.printExprPrec(it.Cond, 0)
 		p.out.WriteString(" do\n")
-		p.printItems(it.Body, depth+1)
+		p.printBody(it.Body, it.BodyTrailing, depth+1)
 		p.indent(depth)
 		p.out.WriteString("end")
 	case *LocalStmt:
@@ -172,7 +182,7 @@ func (p *printer) printItemKind(item Item, depth int) {
 		}
 	case *FnDef:
 		p.out.WriteString("fn " + it.Name + "(" + strings.Join(it.Params, ", ") + ") {\n")
-		p.printItems(it.Body, depth+1)
+		p.printBody(it.Body, it.BodyTrailing, depth+1)
 		p.indent(depth)
 		p.out.WriteString("}")
 	case *ExprStmt:

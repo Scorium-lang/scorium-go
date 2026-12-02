@@ -110,7 +110,10 @@ type NodeDecl struct {
 	Name   string
 	Header *HeaderValue // nil when the node has no header
 	Body   []Item
-	Trivia *Trivia
+	// BodyTrailing holds comments between the last body item and the
+	// closing `}`/`end`, kept for the formatter (scorium-spec §4).
+	BodyTrailing []Comment
+	Trivia       *Trivia
 }
 
 func (*NodeDecl) itemNode()             {}
@@ -120,18 +123,23 @@ func (n *NodeDecl) ItemTrivia() *Trivia { return n.Trivia }
 
 // IfBranch is one `if`/`elseif` condition-and-body pair.
 type IfBranch struct {
-	Cond Expr
-	Body []Item
+	Cond         Expr
+	Body         []Item
+	BodyTrailing []Comment // comments before the next branch or `end`
 }
 
 type IfStmt struct {
 	Span     Span
 	Cond     Expr
 	ThenBody []Item
-	Elifs    []IfBranch
-	ElseBody []Item // nil when there is no `else` branch
-	HasElse  bool
-	Trivia   *Trivia
+	// ThenTrailing and ElseTrailing hold comments before the branch's
+	// closing keyword, kept for the formatter (scorium-spec §4).
+	ThenTrailing []Comment
+	Elifs        []IfBranch
+	ElseBody     []Item // nil when there is no `else` branch
+	ElseTrailing []Comment
+	HasElse      bool
+	Trivia       *Trivia
 }
 
 func (*IfStmt) itemNode()             {}
@@ -147,7 +155,10 @@ type ForStmt struct {
 	Stop    Expr
 	Step    Expr // nil when no step expression was written
 	Body    []Item
-	Trivia  *Trivia
+	// BodyTrailing holds comments between the last body item and the
+	// closing `}`/`end`, kept for the formatter (scorium-spec §4).
+	BodyTrailing []Comment
+	Trivia       *Trivia
 }
 
 func (*ForStmt) itemNode()             {}
@@ -156,10 +167,13 @@ func (n *ForStmt) SetItemSpan(s Span)  { n.Span = s }
 func (n *ForStmt) ItemTrivia() *Trivia { return n.Trivia }
 
 type WhileStmt struct {
-	Span   Span
-	Cond   Expr
-	Body   []Item
-	Trivia *Trivia
+	Span Span
+	Cond Expr
+	Body []Item
+	// BodyTrailing holds comments between the last body item and the
+	// closing `}`/`end`, kept for the formatter (scorium-spec §4).
+	BodyTrailing []Comment
+	Trivia       *Trivia
 }
 
 func (*WhileStmt) itemNode()             {}
@@ -198,7 +212,10 @@ type FnDef struct {
 	Name   string
 	Params []string
 	Body   []Item
-	Trivia *Trivia
+	// BodyTrailing holds comments between the last body item and the
+	// closing `}`/`end`, kept for the formatter (scorium-spec §4).
+	BodyTrailing []Comment
+	Trivia       *Trivia
 }
 
 func (*FnDef) itemNode()             {}

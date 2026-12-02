@@ -9,6 +9,12 @@ versions.
 
 ## [Unreleased]
 
+### Added
+
+- `BodyTrailing` (nodes, functions, loops, `elseif` branches) and
+  `ThenTrailing`/`ElseTrailing` (`if`) hold the comments before a block's
+  closing keyword.
+
 ### Fixed
 
 - `include` works again when the base directory is relative (`scorium eval
@@ -68,6 +74,10 @@ versions.
   variables are still never reassigned.
 - Comments inside an expression (`x = 1 + --[[ c ]] 2`, `[1, -- c` across
   lines) are accepted and dropped by `fmt` instead of failing to parse.
+- `fmt` keeps comments that sit right before a closing `}`, `end`,
+  `elseif` or `else` (they were deleted), drops a blank line directly
+  after `{`, and formats a file that starts with blank lines the same way
+  on every run.
 
 ## [0.1.0] - 2026-08-31
 

@@ -161,16 +161,15 @@ func containsKind(stops []TokenKind, k TokenKind) bool {
 
 // parseBodyUntil parses items until one of stops is next, requiring a
 // newline between consecutive items (matches parseDocument's own
-// top-level rule). Discards any dangling comments right before the stop
-// token (e.g. just before `end`) -- not attached anywhere in this AST, a
-// minor known gap (no fixture exercises it, matches scorium-js).
-func (p *parser) parseBodyUntil(stops []TokenKind) ([]Item, error) {
+// top-level rule). Comments right before the stop token (e.g. just
+// before `end`) are returned as the body's trailing comments.
+func (p *parser) parseBodyUntil(stops []TokenKind) ([]Item, []Comment, error) {
 	if err := p.enter(p.peek()); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	items, _, err := p.parseItemsAndTrailing(stops)
+	items, trailing, err := p.parseItemsAndTrailing(stops)
 	p.leave()
-	return items, err
+	return items, trailing, err
 }
 
 // parseItemsAndTrailing collects leading comments and a blank-line flag
@@ -386,14 +385,14 @@ func (p *parser) parseItemInner() (Item, error) {
 	if _, err := p.expect(TokLBrace); err != nil {
 		return nil, err
 	}
-	body, err := p.parseBodyUntil([]TokenKind{TokRBrace})
+	body, trailing, err := p.parseBodyUntil([]TokenKind{TokRBrace})
 	if err != nil {
 		return nil, err
 	}
 	if _, err := p.expect(TokRBrace); err != nil {
 		return nil, err
 	}
-	return &NodeDecl{Name: nameTok.Text, Header: header, Body: body}, nil
+	return &NodeDecl{Name: nameTok.Text, Header: header, Body: body, BodyTrailing: trailing}, nil
 }
 
 func (p *parser) parseIf() (Item, error) {
@@ -407,7 +406,7 @@ func (p *parser) parseIf() (Item, error) {
 	if _, err := p.expect(TokThen); err != nil {
 		return nil, err
 	}
-	thenBody, err := p.parseBodyUntil([]TokenKind{TokElseif, TokElse, TokEnd})
+	thenBody, thenTrailing, err := p.parseBodyUntil([]TokenKind{TokElseif, TokElse, TokEnd})
 	if err != nil {
 		return nil, err
 	}
@@ -421,18 +420,19 @@ func (p *parser) parseIf() (Item, error) {
 		if _, err := p.expect(TokThen); err != nil {
 			return nil, err
 		}
-		body, err := p.parseBodyUntil([]TokenKind{TokElseif, TokElse, TokEnd})
+		body, trailing, err := p.parseBodyUntil([]TokenKind{TokElseif, TokElse, TokEnd})
 		if err != nil {
 			return nil, err
 		}
-		elifs = append(elifs, IfBranch{Cond: c, Body: body})
+		elifs = append(elifs, IfBranch{Cond: c, Body: body, BodyTrailing: trailing})
 	}
 	var elseBody []Item
+	var elseTrailing []Comment
 	hasElse := false
 	if p.peek().Kind == TokElse {
 		p.advance()
 		hasElse = true
-		elseBody, err = p.parseBodyUntil([]TokenKind{TokEnd})
+		elseBody, elseTrailing, err = p.parseBodyUntil([]TokenKind{TokEnd})
 		if err != nil {
 			return nil, err
 		}
@@ -440,7 +440,7 @@ func (p *parser) parseIf() (Item, error) {
 	if _, err := p.expect(TokEnd); err != nil {
 		return nil, err
 	}
-	return &IfStmt{Cond: cond, ThenBody: thenBody, Elifs: elifs, ElseBody: elseBody, HasElse: hasElse}, nil
+	return &IfStmt{Cond: cond, ThenBody: thenBody, ThenTrailing: thenTrailing, Elifs: elifs, ElseBody: elseBody, ElseTrailing: elseTrailing, HasElse: hasElse}, nil
 }
 
 func (p *parser) parseFor() (Item, error) {
@@ -476,14 +476,14 @@ func (p *parser) parseFor() (Item, error) {
 	if _, err := p.expect(TokDo); err != nil {
 		return nil, err
 	}
-	body, err := p.parseBodyUntil([]TokenKind{TokEnd})
+	body, trailing, err := p.parseBodyUntil([]TokenKind{TokEnd})
 	if err != nil {
 		return nil, err
 	}
 	if _, err := p.expect(TokEnd); err != nil {
 		return nil, err
 	}
-	return &ForStmt{VarName: varTok.Text, Start: start, Stop: stop, Step: step, Body: body}, nil
+	return &ForStmt{VarName: varTok.Text, Start: start, Stop: stop, Step: step, Body: body, BodyTrailing: trailing}, nil
 }
 
 func (p *parser) parseWhile() (Item, error) {
@@ -497,14 +497,14 @@ func (p *parser) parseWhile() (Item, error) {
 	if _, err := p.expect(TokDo); err != nil {
 		return nil, err
 	}
-	body, err := p.parseBodyUntil([]TokenKind{TokEnd})
+	body, trailing, err := p.parseBodyUntil([]TokenKind{TokEnd})
 	if err != nil {
 		return nil, err
 	}
 	if _, err := p.expect(TokEnd); err != nil {
 		return nil, err
 	}
-	return &WhileStmt{Cond: cond, Body: body}, nil
+	return &WhileStmt{Cond: cond, Body: body, BodyTrailing: trailing}, nil
 }
 
 func (p *parser) parseFnDef() (Item, error) {
@@ -540,14 +540,14 @@ func (p *parser) parseFnDef() (Item, error) {
 	if _, err := p.expect(TokLBrace); err != nil {
 		return nil, err
 	}
-	body, err := p.parseBodyUntil([]TokenKind{TokRBrace})
+	body, trailing, err := p.parseBodyUntil([]TokenKind{TokRBrace})
 	if err != nil {
 		return nil, err
 	}
 	if _, err := p.expect(TokRBrace); err != nil {
 		return nil, err
 	}
-	return &FnDef{Name: nameTok.Text, Params: params, Body: body}, nil
+	return &FnDef{Name: nameTok.Text, Params: params, Body: body, BodyTrailing: trailing}, nil
 }
 
 // parseCallArgs assumes lparen is the next token (the callee has already

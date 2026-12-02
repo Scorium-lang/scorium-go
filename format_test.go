@@ -64,3 +64,21 @@ func TestCommentsInsideExpressions(t *testing.T) {
 		t.Fatalf("x = %+v", v)
 	}
 }
+
+// A blank line right after `{` survived formatting, comments right
+// before a closing `}`/`end` were deleted, and "\n\nx = 1" formatted to
+// "\nx = 1" and then to "x = 1".
+func TestFormatBlockEdges(t *testing.T) {
+	assertFormats(t, "n {\n\n    x = 1\n}\n", "n {\n    x = 1\n}\n")
+	assertFormats(t, "n {\n\n    # c\n    x = 1\n}\n", "n {\n    # c\n    x = 1\n}\n")
+	assertFormats(t, "\n\nx = 1\n", "x = 1\n")
+	assertFormats(t, "x = 1\n\ny = 2\n", "x = 1\n\ny = 2\n")
+	assertFormats(t, "n {\n    x = 1\n    # tail\n}\n", "n {\n    x = 1\n    # tail\n}\n")
+	assertFormats(t, "fn f() {\n    # only\n}\n", "fn f() {\n    # only\n}\n")
+	assertFormats(t,
+		"if a then\n    x = 1\n    # then tail\nelseif b then\n    -- elif tail\nelse\n    # e\nend\n",
+		"if a then\n    x = 1\n    # then tail\nelseif b then\n    # elif tail\nelse\n    # e\nend\n")
+	assertFormats(t, "for i = 1, 2 do\n    x = i\n    --[[ keep ]]\nend\n", "for i = 1, 2 do\n    x = i\n    --[[ keep ]]\nend\n")
+	assertFormats(t, "while false do\n# w\nend\n", "while false do\n    # w\nend\n")
+	assertFormats(t, "a {\n    b {\n        x = 1\n        # inner\n    }\n    # outer\n}\n", "a {\n    b {\n        x = 1\n        # inner\n    }\n    # outer\n}\n")
+}
