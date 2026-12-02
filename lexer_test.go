@@ -38,3 +38,58 @@ func TestIntegerLiteralOutOfRange(t *testing.T) {
 		t.Fatalf("huge duration = %+v", v)
 	}
 }
+
+func scriptRaw(t *testing.T, src string) string {
+	t.Helper()
+	doc, err := scorium.Parse(src, scorium.ParseOptions{})
+	if err != nil {
+		t.Fatalf("%q: %v", src, err)
+	}
+	for _, item := range doc.Items {
+		if block, ok := item.(*scorium.ScriptBlock); ok {
+			return block.Raw
+		}
+	}
+	t.Fatalf("%q: no script block", src)
+	return ""
+}
+
+// The script body scanner used to count every brace, so a `}` inside a
+// Lua string or comment ended the body early.
+func TestScriptBodySkipsLuaStringsAndComments(t *testing.T) {
+	bodies := []string{
+		` print("}") `,
+		` print('}') `,
+		` print("\"}") `,
+		"\n  local close = \"}\"   -- a lone } in a comment\n  local long = [[ { ]]\n",
+		" local s = [==[ ]] } ]=] ]==] ",
+		" --[[ } ]] x = 1 ",
+		" --[=[ ]] } ]=] x = 1 ",
+		" t = { a = { 1 } } ",
+		" x = a[b[1]] ",
+		" x = 1 - -1 ",
+	}
+	for _, body := range bodies {
+		src := "script {" + body + "}\nafter = 1\n"
+		if got := scriptRaw(t, src); got != body {
+			t.Errorf("body %q captured as %q", body, got)
+		}
+		_, code := evalCode(t, src, scorium.EvalOptions{})
+		if code != "scorium::eval::script_error" {
+			t.Errorf("body %q: eval got %q, want scorium::eval::script_error", body, code)
+		}
+	}
+}
+
+func TestUnterminatedScriptBodyIsUnexpectedEOF(t *testing.T) {
+	for _, src := range []string{
+		"script { x = 1\n",
+		"script { s = [[ }\n",
+		"script { --[==[ } ]] }\n",
+		"script { s = \"}\n",
+	} {
+		if code := parseCode(t, src, scorium.ParseOptions{}); code != "scorium::parse::unexpected_eof" {
+			t.Errorf("%q: got %q, want scorium::parse::unexpected_eof", src, code)
+		}
+	}
+}

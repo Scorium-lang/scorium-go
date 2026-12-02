@@ -1,6 +1,9 @@
 package scorium
 
-import "strconv"
+import (
+	"strconv"
+	"strings"
+)
 
 // Lexer for scorium-spec §1. Two context-sensitive rules, both tracked
 // as internal state derived from the previously emitted token (no
@@ -309,10 +312,9 @@ func (l *Lexer) lexLineComment(start, prefixLen int) Token {
 
 // lexScriptBody captures `script { raw_lua_text }` verbatim from raw
 // source (never tokenized as Scorium, never reformatted; scorium-spec
-// §1), by naive brace-depth counting. Known limitation, not exercised by
-// any fixture: this doesn't understand Lua's own string/comment syntax,
-// so a `{`/`}` inside a Lua string or comment would miscount --
-// scorium-rust's own lexer is more careful here.
+// §1). The matching `}` is found with the spec's script body scanning
+// rules: Lua short strings, long strings, line comments and long
+// comments are skipped, so braces inside them are not counted.
 func (l *Lexer) lexScriptBody() (Token, error) {
 	for l.pos < len(l.src) {
 		b := l.src[l.pos]
@@ -332,23 +334,95 @@ func (l *Lexer) lexScriptBody() (Token, error) {
 	l.pos++
 	bodyStart := l.pos
 	depth := 1
-	for l.pos < len(l.src) && depth > 0 {
+	for l.pos < len(l.src) {
 		ch := l.src[l.pos]
-		if ch == '{' {
+		switch {
+		case ch == '"' || ch == '\'':
+			l.skipLuaShortString(ch)
+		case ch == '-' && l.at(l.pos+1) == '-':
+			commentStart := l.pos
+			l.pos += 2
+			if equals, openerLen, ok := l.luaLongBracketAt(l.pos); ok {
+				if err := l.skipLuaLongBracket(equals, openerLen, commentStart); err != nil {
+					return Token{}, err
+				}
+				continue
+			}
+			for l.pos < len(l.src) && l.src[l.pos] != '\n' {
+				l.pos++
+			}
+		case ch == '[':
+			if equals, openerLen, ok := l.luaLongBracketAt(l.pos); ok {
+				if err := l.skipLuaLongBracket(equals, openerLen, l.pos); err != nil {
+					return Token{}, err
+				}
+				continue
+			}
+			l.pos++
+		case ch == '{':
 			depth++
-		} else if ch == '}' {
+			l.pos++
+		case ch == '}':
 			depth--
-		}
-		if depth > 0 {
+			if depth == 0 {
+				raw := l.src[bodyStart:l.pos]
+				l.pos++ // consume the closing '}'
+				return l.push(TokRawScript, start, Token{ScriptRaw: raw}), nil
+			}
+			l.pos++
+		default:
 			l.pos++
 		}
 	}
-	if depth != 0 {
-		return Token{}, l.fail("scorium::parse::unexpected_eof", "unterminated script block", start, l.pos)
+	return Token{}, l.fail("scorium::parse::unexpected_eof", "unterminated script block", start, l.pos)
+}
+
+// skipLuaShortString skips a Lua '...' or "..." string starting at the
+// quote; a backslash skips the byte after it. An unclosed string runs to
+// the end of input (Lua syntax errors surface when the script runs).
+func (l *Lexer) skipLuaShortString(quote byte) {
+	l.pos++
+	for l.pos < len(l.src) {
+		ch := l.src[l.pos]
+		l.pos++
+		if ch == '\\' {
+			l.pos++
+		} else if ch == quote {
+			return
+		}
 	}
-	raw := l.src[bodyStart:l.pos]
-	l.pos++ // consume the closing '}'
-	return l.push(TokRawScript, start, Token{ScriptRaw: raw}), nil
+	if l.pos > len(l.src) {
+		l.pos = len(l.src)
+	}
+}
+
+// luaLongBracketAt reports a Lua long bracket opener (`[[`, `[=[`, ...)
+// at pos: its number of `=` and its byte length.
+func (l *Lexer) luaLongBracketAt(pos int) (equals, openerLen int, ok bool) {
+	if l.at(pos) != '[' || pos >= len(l.src) {
+		return 0, 0, false
+	}
+	cursor := pos + 1
+	for cursor < len(l.src) && l.src[cursor] == '=' {
+		cursor++
+	}
+	if cursor >= len(l.src) || l.src[cursor] != '[' {
+		return 0, 0, false
+	}
+	return cursor - pos - 1, cursor + 1 - pos, true
+}
+
+// skipLuaLongBracket skips from an opener at l.pos to its matching
+// closer (`]`, the same number of `=`, `]`).
+func (l *Lexer) skipLuaLongBracket(equals, openerLen, start int) error {
+	closer := "]" + strings.Repeat("=", equals) + "]"
+	rel := strings.Index(l.src[l.pos+openerLen:], closer)
+	if rel < 0 {
+		l.pos = len(l.src)
+		return l.fail("scorium::parse::unexpected_eof", "unterminated Lua long bracket in the script body", start, l.pos)
+	}
+	l.pos += openerLen + rel + len(closer)
+	return nil
 }
 
 func (l *Lexer) lexBlockComment(start int) (Token, error) {

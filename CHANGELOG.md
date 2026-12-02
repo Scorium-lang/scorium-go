@@ -31,6 +31,10 @@ versions.
   `scorium::lex::integer_out_of_range` error instead of silently clamping
   to the maximum. `-9223372036854775808` is out of range too (write
   `-9223372036854775807 - 1`).
+- A `}` inside a Lua string or comment no longer ends a `script { }`
+  body early: the body is scanned with the spec's rules (short strings,
+  long strings, line and long comments are skipped). Running a script
+  still raises `scorium::eval::script_error`.
 
 ## [0.1.0] - 2026-08-31
 
