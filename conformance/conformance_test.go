@@ -88,6 +88,9 @@ type fixture struct {
 		IncludesEnabled      *bool `json:"includes_enabled"`
 		AllowParentTraversal *bool `json:"allow_parent_traversal"`
 		MaxNestingDepth      *int  `json:"max_nesting_depth"`
+		MaxEvalSteps         *int  `json:"max_eval_steps"`
+		MaxStringBytes       *int  `json:"max_string_bytes"`
+		MaxListItems         *int  `json:"max_list_items"`
 	} `json:"options"`
 	Input  *string `json:"input"`
 	Output *string `json:"output"`
@@ -177,6 +180,15 @@ func runFixture(t *testing.T, path string) {
 		}
 		if fx.Options.MaxFunctionCallDepth != nil {
 			sandbox.MaxFunctionCallDepth = *fx.Options.MaxFunctionCallDepth
+		}
+		if fx.Options.MaxEvalSteps != nil {
+			sandbox.MaxEvalSteps = *fx.Options.MaxEvalSteps
+		}
+		if fx.Options.MaxStringBytes != nil {
+			sandbox.MaxStringBytes = *fx.Options.MaxStringBytes
+		}
+		if fx.Options.MaxListItems != nil {
+			sandbox.MaxListItems = *fx.Options.MaxListItems
 		}
 		options.Sandbox = sandbox
 		if fx.Options.IncludesEnabled != nil || fx.Options.AllowParentTraversal != nil {

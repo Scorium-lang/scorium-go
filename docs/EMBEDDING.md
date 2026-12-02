@@ -267,8 +267,12 @@ entries, err := scorium.Evaluate(doc, scorium.EvalOptions{
 
 `Sandbox` is a pointer the same way `IncludePolicy` is -- `nil` means
 the documented defaults (1,000,000 total loop iterations, 256 nested
-Scorium function calls per evaluation). A limit applies to the whole
-evaluation, including included files and nested blocks.
+Scorium function calls, 10,000,000 evaluation steps, 16 MiB strings and
+1,000,000-item lists per evaluation). In a non-nil value, a zero
+`MaxEvalSteps`, `MaxStringBytes` or `MaxListItems` means its default. A
+limit applies to the whole evaluation, including included files and
+nested blocks. `ParseOptions.MaxNestingDepth` (default 256) bounds syntax
+nesting.
 
 There are no script instruction or Lua-memory options because this
 package does not execute `script { }`.

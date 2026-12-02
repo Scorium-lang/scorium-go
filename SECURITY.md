@@ -25,6 +25,9 @@ language core's own resource limits and `include` path containment:
 
 - Loop iterations are bounded by `SandboxOptions.MaxLoopIterations`.
 - Function call depth is bounded by `SandboxOptions.MaxFunctionCallDepth`.
+- Total work, string size and list size are bounded by
+  `SandboxOptions.MaxEvalSteps`, `MaxStringBytes` and `MaxListItems`, and
+  syntax nesting by `ParseOptions.MaxNestingDepth`.
 - Includes obey the host's `IncludePolicy`, including cycle detection and
   a default ban on `..` parent traversal and absolute paths, enforced on
   canonical, symlink-resolved paths.

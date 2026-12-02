@@ -11,6 +11,14 @@ versions.
 
 ### Added
 
+- Evaluation budgets from the spec draft (§3, §6):
+  `SandboxOptions.MaxEvalSteps` (loop iterations plus function calls,
+  default 10,000,000, `scorium::eval::step_budget_exceeded`),
+  `MaxStringBytes` (default 16 MiB, `scorium::eval::string_size_exceeded`)
+  and `MaxListItems` (default 1,000,000,
+  `scorium::eval::list_size_exceeded`). A zero value means the default.
+  They stop exponential recursion and interpolation that doubles a string
+  on every line.
 - `BodyTrailing` (nodes, functions, loops, `elseif` branches) and
   `ThenTrailing`/`ElseTrailing` (`if`) hold the comments before a block's
   closing keyword.

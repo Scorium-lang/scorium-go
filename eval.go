@@ -52,15 +52,44 @@ type IncludeResolver interface {
 
 // SandboxOptions are required-but-defaults-open resource limits
 // (scorium-spec §3/§6): existence, configurability, and the error path
-// are normative; these default values are scorium-rust's own, not
-// independently justified. Script instruction/memory limits aren't
-// included -- no Lua VM is embedded, so they don't apply yet.
+// are normative; the default values are recommendations. Script
+// instruction/memory limits aren't included -- no Lua VM is embedded, so
+// they don't apply yet.
+//
+// MaxEvalSteps, MaxStringBytes and MaxListItems were added after the
+// first release; 0 means their default, so an existing
+// &SandboxOptions{MaxLoopIterations: ..., MaxFunctionCallDepth: ...}
+// keeps working.
 type SandboxOptions struct {
 	MaxLoopIterations    int
 	MaxFunctionCallDepth int
+	// MaxEvalSteps bounds loop iterations plus Scorium and host function
+	// calls across one evaluation (scorium::eval::step_budget_exceeded).
+	MaxEvalSteps int
+	// MaxStringBytes bounds the UTF-8 length of any string value
+	// (scorium::eval::string_size_exceeded).
+	MaxStringBytes int
+	// MaxListItems bounds the items of any one list value; nested lists
+	// count toward their own list (scorium::eval::list_size_exceeded).
+	MaxListItems int
 }
 
-var defaultSandbox = SandboxOptions{MaxLoopIterations: 1_000_000, MaxFunctionCallDepth: 256}
+// Defaults for the SandboxOptions limits.
+const (
+	DefaultMaxLoopIterations    = 1_000_000
+	DefaultMaxFunctionCallDepth = 256
+	DefaultMaxEvalSteps         = 10_000_000
+	DefaultMaxStringBytes       = 16 << 20
+	DefaultMaxListItems         = 1_000_000
+)
+
+var defaultSandbox = SandboxOptions{
+	MaxLoopIterations:    DefaultMaxLoopIterations,
+	MaxFunctionCallDepth: DefaultMaxFunctionCallDepth,
+	MaxEvalSteps:         DefaultMaxEvalSteps,
+	MaxStringBytes:       DefaultMaxStringBytes,
+	MaxListItems:         DefaultMaxListItems,
+}
 
 // HostFunction is a host function reachable from expressions (f(a, b))
 // exactly like a Scorium fn -- "one registry, multiple surfaces"
@@ -111,6 +140,7 @@ type frame map[string]*binding
 // across the *whole* evaluation (scorium-spec §3), not per-scope.
 type evalBudget struct {
 	loopIterationsUsed int
+	stepsUsed          int
 	callDepth          int
 	// nesting counts evalItem/evalExpr frames currently on the Go stack,
 	// so a host that raises MaxFunctionCallDepth past what the stack can
@@ -172,6 +202,9 @@ type evalCtx struct {
 	includeRoot          *includeRoot
 	maxLoopIterations    int
 	maxFunctionCallDepth int
+	maxEvalSteps         int
+	maxStringBytes       int
+	maxListItems         int
 	budget               *evalBudget
 }
 
@@ -197,6 +230,15 @@ func Evaluate(doc *Document, options EvalOptions) ([]Entry, error) {
 	sandbox := defaultSandbox
 	if options.Sandbox != nil {
 		sandbox = *options.Sandbox
+		if sandbox.MaxEvalSteps <= 0 {
+			sandbox.MaxEvalSteps = DefaultMaxEvalSteps
+		}
+		if sandbox.MaxStringBytes <= 0 {
+			sandbox.MaxStringBytes = DefaultMaxStringBytes
+		}
+		if sandbox.MaxListItems <= 0 {
+			sandbox.MaxListItems = DefaultMaxListItems
+		}
 	}
 	includePolicy := IncludePolicy{Enabled: true, AllowParentTraversal: false}
 	if options.IncludePolicy != nil {
@@ -231,6 +273,9 @@ func Evaluate(doc *Document, options EvalOptions) ([]Entry, error) {
 		includeRoot:          &includeRoot{dir: baseDir},
 		maxLoopIterations:    sandbox.MaxLoopIterations,
 		maxFunctionCallDepth: sandbox.MaxFunctionCallDepth,
+		maxEvalSteps:         sandbox.MaxEvalSteps,
+		maxStringBytes:       sandbox.MaxStringBytes,
+		maxListItems:         sandbox.MaxListItems,
 		budget:               &evalBudget{},
 	}
 	if ctx.hostFunctions == nil {
@@ -591,9 +636,9 @@ func execCallStmt(expr Expr, span Span, ctx *evalCtx) error {
 						}
 						args[i] = v
 					}
-					result, err := hostFn(args)
+					result, err := callHost(ctx, hostFn, args)
 					if err != nil {
-						return newBareError("scorium::eval::type_error", err.Error())
+						return err
 					}
 					*ctx.sink = append(*ctx.sink, &HostCallEntry{Name: ident.Name, Args: args, Result: result, Span: span})
 					return nil
@@ -807,12 +852,68 @@ func execInclude(pathStr string, ctx *evalCtx, span Span) (flow, error) {
 }
 
 // checkLoopBudget enforces the total for/while iterations allowed across
-// one whole evaluation (scorium-spec §3), not per-loop.
+// one whole evaluation (scorium-spec §3), not per-loop. Each iteration is
+// also one evaluation step.
 func checkLoopBudget(ctx *evalCtx) error {
 	ctx.budget.loopIterationsUsed++
 	if ctx.budget.loopIterationsUsed > ctx.maxLoopIterations {
 		return newBareError("scorium::eval::loop_budget_exceeded",
 			fmt.Sprintf("loop budget exceeded (%d iterations); this program may not terminate", ctx.maxLoopIterations))
+	}
+	return countStep(ctx)
+}
+
+// countStep counts one evaluation step (a loop iteration or a Scorium or
+// host function call, scorium-spec §3). The step past the limit fails,
+// which stops exponential work that stays inside the loop budget and the
+// call depth, such as a doubly recursive fn.
+func countStep(ctx *evalCtx) error {
+	ctx.budget.stepsUsed++
+	if ctx.budget.stepsUsed > ctx.maxEvalSteps {
+		return newBareError("scorium::eval::step_budget_exceeded",
+			fmt.Sprintf("evaluation step budget exceeded (%d loop iterations and function calls)", ctx.maxEvalSteps))
+	}
+	return nil
+}
+
+func stringSizeError(ctx *evalCtx) error {
+	return newBareError("scorium::eval::string_size_exceeded",
+		fmt.Sprintf("a string is longer than the limit of %d bytes", ctx.maxStringBytes))
+}
+
+// checkString enforces MaxStringBytes on a string produced by evaluation.
+func checkString(ctx *evalCtx, s string) (Value, error) {
+	if len(s) > ctx.maxStringBytes {
+		return Value{}, stringSizeError(ctx)
+	}
+	return StringValue(s), nil
+}
+
+func checkListLen(ctx *evalCtx, n int) error {
+	if n > ctx.maxListItems {
+		return newBareError("scorium::eval::list_size_exceeded",
+			fmt.Sprintf("a list has %d items, more than the limit of %d", n, ctx.maxListItems))
+	}
+	return nil
+}
+
+// checkHostValue applies the string and list size limits to a value that
+// came from the host, including every list nested inside it.
+func checkHostValue(ctx *evalCtx, v Value) error {
+	switch v.Kind {
+	case VString:
+		if len(v.Str) > ctx.maxStringBytes {
+			return stringSizeError(ctx)
+		}
+	case VList:
+		if err := checkListLen(ctx, len(v.List)); err != nil {
+			return err
+		}
+		for _, item := range v.List {
+			if err := checkHostValue(ctx, item); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -848,13 +949,13 @@ func evalExprInner(expr Expr, ctx *evalCtx) (Value, error) {
 		return NilValue(), nil
 	case StrExpr:
 		if e.Lit.Kind == StrLitQuoted {
-			return StringValue(e.Lit.Text), nil
+			return checkString(ctx, e.Lit.Text)
 		}
 		s, err := evalBareParts(e.Lit.Parts, ctx)
 		if err != nil {
 			return Value{}, err
 		}
-		return StringValue(s), nil
+		return checkString(ctx, s)
 	case ColorExpr:
 		return parseColor(e.Hex), nil
 	case DurationExpr:
@@ -863,6 +964,9 @@ func evalExprInner(expr Expr, ctx *evalCtx) (Value, error) {
 		}
 		return DurationValue(e.Amount, e.Unit), nil
 	case ListExpr:
+		if err := checkListLen(ctx, len(e.Items)); err != nil {
+			return Value{}, err
+		}
 		items := make([]Value, len(e.Items))
 		for i, it := range e.Items {
 			v, err := evalExpr(it, ctx)
@@ -888,7 +992,7 @@ func evalExprInner(expr Expr, ctx *evalCtx) (Value, error) {
 		if v, ok := ctx.hostValues[e.Name]; ok {
 			return v, nil
 		}
-		return StringValue(e.Name), nil
+		return checkString(ctx, e.Name)
 	case UnaryExpr:
 		v, err := evalExpr(e.Operand, ctx)
 		if err != nil {
@@ -912,7 +1016,7 @@ func evalExprInner(expr Expr, ctx *evalCtx) (Value, error) {
 // (.field(...)) is; see evalCall's member-callee branch.
 func evalMember(base Expr, field string, ctx *evalCtx) (Value, error) {
 	if ident, ok := base.(IdentExpr); ok && !isBound(ctx, ident.Name) {
-		return StringValue(ident.Name + "." + field), nil
+		return checkString(ctx, ident.Name+"."+field)
 	}
 	baseVal, err := evalExpr(base, ctx)
 	if err != nil {
@@ -948,11 +1052,7 @@ func evalCall(callee Expr, argExprs []Expr, ctx *evalCtx) (Value, error) {
 			if err != nil {
 				return Value{}, err
 			}
-			result, err := hostFn(argValues)
-			if err != nil {
-				return Value{}, newBareError("scorium::eval::type_error", err.Error())
-			}
-			return result, nil
+			return callHost(ctx, hostFn, argValues)
 		}
 		return Value{}, newBareError("scorium::eval::unknown_function", "unknown function `"+ident.Name+"`")
 	}
@@ -969,6 +1069,9 @@ func evalCall(callee Expr, argExprs []Expr, ctx *evalCtx) (Value, error) {
 		newFrame[paramName] = &binding{value: v, reassignable: false}
 	}
 
+	if err := countStep(ctx); err != nil {
+		return Value{}, err
+	}
 	ctx.budget.callDepth++
 	if ctx.budget.callDepth > ctx.maxFunctionCallDepth {
 		ctx.budget.callDepth--
@@ -987,6 +1090,22 @@ func evalCall(callee Expr, argExprs []Expr, ctx *evalCtx) (Value, error) {
 		return f.value, nil
 	}
 	return NilValue(), nil
+}
+
+// callHost runs a host function as one evaluation step and applies the
+// size limits to its result. A host error is a type_error.
+func callHost(ctx *evalCtx, hostFn HostFunction, args []Value) (Value, error) {
+	if err := countStep(ctx); err != nil {
+		return Value{}, err
+	}
+	result, err := hostFn(args)
+	if err != nil {
+		return Value{}, newBareError("scorium::eval::type_error", err.Error())
+	}
+	if err := checkHostValue(ctx, result); err != nil {
+		return Value{}, err
+	}
+	return result, nil
 }
 
 func evalExprs(exprs []Expr, ctx *evalCtx) ([]Value, error) {
@@ -1034,23 +1153,64 @@ func callMethod(base Value, field string, args []Value) (Value, error) {
 }
 
 func evalBareParts(parts []BarePart, ctx *evalCtx) (string, error) {
-	var out strings.Builder
+	out := &limitedBuilder{limit: ctx.maxStringBytes}
 	for _, part := range parts {
 		if part.Kind == BarePartLit {
 			out.WriteString(part.Text)
-			continue
+		} else {
+			bound, ok := resolveLocal(ctx, part.Name)
+			if !ok {
+				bound, ok = ctx.atVars[part.Name]
+			}
+			if !ok {
+				return "", newBareError("scorium::eval::undefined_interpolation",
+					fmt.Sprintf("`$%s` is not defined; define it first with `@%s = value`", part.Name, part.Name))
+			}
+			writeDisplay(out, bound)
 		}
-		bound, ok := resolveLocal(ctx, part.Name)
-		if !ok {
-			bound, ok = ctx.atVars[part.Name]
+		if out.over {
+			return "", stringSizeError(ctx)
 		}
-		if !ok {
-			return "", newBareError("scorium::eval::undefined_interpolation",
-				fmt.Sprintf("`$%s` is not defined; define it first with `@%s = value`", part.Name, part.Name))
-		}
-		out.WriteString(displayValue(bound))
 	}
-	return out.String(), nil
+	return out.b.String(), nil
+}
+
+// limitedBuilder stops growing once it passes its limit, so
+// interpolating a large (or deeply shared, nested) list cannot build a
+// huge string before the size check runs.
+type limitedBuilder struct {
+	b     strings.Builder
+	limit int
+	over  bool
+}
+
+func (l *limitedBuilder) WriteString(s string) {
+	if l.over {
+		return
+	}
+	if l.b.Len()+len(s) > l.limit {
+		l.over = true
+		return
+	}
+	l.b.WriteString(s)
+}
+
+func writeDisplay(out *limitedBuilder, v Value) {
+	if v.Kind != VList {
+		out.WriteString(displayValue(v))
+		return
+	}
+	out.WriteString("[")
+	for i, item := range v.List {
+		if out.over {
+			return
+		}
+		if i > 0 {
+			out.WriteString(", ")
+		}
+		writeDisplay(out, item)
+	}
+	out.WriteString("]")
 }
 
 // displayValue renders a value for $-interpolation into a bare string --

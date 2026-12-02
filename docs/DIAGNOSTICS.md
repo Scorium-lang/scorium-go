@@ -60,6 +60,9 @@ if errors.As(err, &se) && se.Code == "scorium::eval::division_by_zero" {
 | `scorium::eval::script_error` | Script execution was requested; this package has no Lua VM. |
 | `scorium::eval::loop_budget_exceeded` | The evaluation exceeded its loop budget. |
 | `scorium::eval::call_depth_exceeded` | Scorium function nesting exceeded its limit. |
+| `scorium::eval::step_budget_exceeded` | Loop iterations plus function calls exceeded `MaxEvalSteps`. |
+| `scorium::eval::string_size_exceeded` | A string is longer, in UTF-8 bytes, than `MaxStringBytes`. |
+| `scorium::eval::list_size_exceeded` | A list has more items than `MaxListItems`. |
 
 ## Schema (`scorium::schema`)
 
