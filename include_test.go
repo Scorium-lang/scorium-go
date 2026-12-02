@@ -140,8 +140,11 @@ func TestIncludeWithFilesystemRootBaseDir(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rel := strings.TrimPrefix(filepath.ToSlash(canonical), "/")
-	entries, code := evalCode(t, "include \""+rel+"\"\n", scorium.EvalOptions{BaseDir: "/"})
+	// The filesystem root is "/" on Unix and the volume root (e.g. `C:\`) on Windows.
+	volume := filepath.VolumeName(canonical)
+	fsRoot := volume + string(filepath.Separator)
+	rel := strings.TrimPrefix(filepath.ToSlash(strings.TrimPrefix(canonical, volume)), "/")
+	entries, code := evalCode(t, "include \""+rel+"\"\n", scorium.EvalOptions{BaseDir: fsRoot})
 	if code != "" {
 		t.Fatalf("unexpected %s", code)
 	}
